@@ -1,0 +1,12 @@
+[Unit]
+Description=Silex Redmi 9A Built-in Wi-Fi (MT6765 CONNAC1)
+After=systemd-modules-load.service NetworkManager.service
+Before=silex-gui.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/silex-wifi/start-wifi.sh
+
+[Install]
+WantedBy=multi-user.target

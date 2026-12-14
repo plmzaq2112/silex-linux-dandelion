@@ -1,0 +1,213 @@
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <linux/input-event-codes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "silex.h"
+
+void
+silex_lock_init(struct silex_compositor *comp)
+{
+   struct silex_lock *lk = &comp->lock;
+   memset(lk, 0, sizeof(*lk));
+   lk->pressed_key = -1;
+   snprintf(lk->expected_pin, sizeof(lk->expected_pin), "%s", "1234");
+
+   const char *env_pin = getenv("SILEX_PIN");
+   if (env_pin && strlen(env_pin) >= 4 && strlen(env_pin) < sizeof(lk->expected_pin)) {
+      snprintf(lk->expected_pin, sizeof(lk->expected_pin), "%s", env_pin);
+   } else {
+      FILE *f = fopen("/etc/silex-pin", "r");
+      if (f) {
+         char buf[16] = { 0 };
+         if (fgets(buf, sizeof(buf), f)) {
+            char *nl = strpbrk(buf, "\r\n ");
+            if (nl) *nl = '\0';
+            if (strlen(buf) >= 4)
+               snprintf(lk->expected_pin, sizeof(lk->expected_pin), "%s", buf);
+         }
+         fclose(f);
+      }
+   }
+}
+
+void
+silex_lock_engage(struct silex_compositor *comp)
+{
+   if (comp->is_locked) return;
+   comp->is_locked = true;
+   comp->l3_mode = SILEX_L3_NONE;
+   comp->overview_active = false;
+   comp->dragging_brightness = false;
+   comp->lock.pin_mode = false;
+   comp->lock.pin_len = 0;
+   comp->lock.pin_buf[0] = '\0';
+   comp->lock.pressed_key = -1;
+   comp->lock.press_until_ms = 0;
+   comp->lock.swiping = false;
+   comp->lock.swipe_offset = 0.0f;
+
+   /* Cancel all active client touches so nothing leaks through */
+   struct silex_surface *s;
+   wl_list_for_each(s, &comp->surfaces, link) {
+      if (s->layer != SILEX_LAYER_L5_LOCK)
+         silex_input_cancel_surface_touches(comp, s);
+   }
+   silex_shell_poll_telemetry(comp);
+   silex_drm_schedule_repaint(comp);
+}
+
+static void
+lock_try_digit(struct silex_compositor *comp, char digit)
+{
+   struct silex_lock *lk = &comp->lock;
+   uint32_t now = silex_now_msec();
+   if (lk->lockout_until_ms && now < lk->lockout_until_ms) {
+      silex_drm_schedule_repaint(comp);
+      return;
+   }
+   lk->lockout_until_ms = 0;
+
+   int target_len = (int)strlen(lk->expected_pin);
+   if (lk->pin_len < target_len && lk->pin_len < (int)sizeof(lk->pin_buf) - 1) {
+      lk->dot_pop_ms[lk->pin_len] = now;
+      lk->pin_buf[lk->pin_len++] = digit;
+      lk->pin_buf[lk->pin_len] = '\0';
+   }
+
+   if (lk->pin_len == target_len) {
+      if (strcmp(lk->pin_buf, lk->expected_pin) == 0) {
+         /* Unlock! */
+         lk->fail_count = 0;
+         lk->pin_len = 0;
+         lk->pin_buf[0] = '\0';
+         lk->pin_mode = false;
+         comp->is_locked = false;
+         silex_shell_relayout(comp);
+         silex_drm_schedule_repaint(comp);
+      } else {
+         /* Wrong PIN */
+         lk->fail_count++;
+         lk->pin_len = 0;
+         lk->pin_buf[0] = '\0';
+         lk->error_flash_ms = now + 800U;
+         if (lk->fail_count >= 5) {
+            lk->lockout_until_ms = now + 15000U;
+            lk->fail_count = 0;
+         }
+         silex_drm_schedule_repaint(comp);
+      }
+   } else {
+      silex_drm_schedule_repaint(comp);
+   }
+}
+
+void
+silex_lock_touch_down(struct silex_compositor *comp, double x, double y)
+{
+   struct silex_lock *lk = &comp->lock;
+   uint32_t W = comp->transform.phys_w;
+   uint32_t H = comp->transform.phys_h;
+
+   if (!lk->pin_mode) {
+      lk->swiping = true;
+      lk->swipe_start_y = y;
+      lk->swipe_offset = 0.0f;
+      return;
+   }
+
+   /* 3x4 PIN keypad geometry (must match gl_renderer.c draw_lock_screen) */
+   double pad_x = 72.0;
+   double gx = pad_x;
+   double gw = (double)W - pad_x * 2.0;
+   double cw = gw / 3.0;
+   double ch = 152.0;
+   double gy = (double)H - 4.0 * ch - 120.0;
+
+   if (x >= gx && x <= gx + gw && y >= gy && y <= gy + 4.0 * ch) {
+      int col = (int)((x - gx) / cw);
+      int row = (int)((y - gy) / ch);
+      if (col >= 0 && col < 3 && row >= 0 && row < 4) {
+         int idx = row * 3 + col;
+         lk->pressed_key = idx;
+         lk->press_until_ms = silex_now_msec() + 180U;
+         if (idx < 9) {
+            lock_try_digit(comp, (char)('1' + idx));
+         } else if (idx == 9) {
+            /* Back to clock screen */
+            lk->pin_mode = false;
+            lk->pin_len = 0;
+            lk->pin_buf[0] = '\0';
+            silex_drm_schedule_repaint(comp);
+         } else if (idx == 10) {
+            lock_try_digit(comp, '0');
+         } else if (idx == 11) {
+            /* Backspace */
+            if (lk->pin_len > 0) {
+               lk->pin_buf[--lk->pin_len] = '\0';
+               silex_drm_schedule_repaint(comp);
+            }
+         }
+      }
+   }
+}
+
+void
+silex_lock_touch_motion(struct silex_compositor *comp, double x, double y)
+{
+   (void)x;
+   struct silex_lock *lk = &comp->lock;
+   if (!lk->pin_mode && lk->swiping) {
+      double dy = lk->swipe_start_y - y;
+      if (dy < 0.0) dy = 0.0;
+      lk->swipe_offset = (float)(dy / 220.0);
+      if (lk->swipe_offset > 1.0f) lk->swipe_offset = 1.0f;
+      silex_drm_schedule_repaint(comp);
+   }
+}
+
+void
+silex_lock_touch_up(struct silex_compositor *comp, double x, double y)
+{
+   (void)x; (void)y;
+   struct silex_lock *lk = &comp->lock;
+   if (!lk->pin_mode && lk->swiping) {
+      lk->swiping = false;
+      if (lk->swipe_offset >= 0.45f) {
+         lk->pin_mode = true;
+         lk->pin_len = 0;
+         lk->pin_buf[0] = '\0';
+      }
+      lk->swipe_offset = 0.0f;
+      silex_drm_schedule_repaint(comp);
+   }
+}
+
+void
+silex_lock_handle_key(struct silex_compositor *comp, uint32_t keycode, bool pressed)
+{
+   if (!pressed) return;
+   struct silex_lock *lk = &comp->lock;
+   if (!lk->pin_mode) {
+      if (keycode == KEY_SPACE || keycode == KEY_ENTER) {
+         lk->pin_mode = true;
+         silex_drm_schedule_repaint(comp);
+      }
+      return;
+   }
+   if (keycode >= KEY_1 && keycode <= KEY_9)
+      lock_try_digit(comp, (char)('1' + (keycode - KEY_1)));
+   else if (keycode == KEY_0)
+      lock_try_digit(comp, '0');
+   else if (keycode == KEY_BACKSPACE && lk->pin_len > 0) {
+      lk->pin_buf[--lk->pin_len] = '\0';
+      silex_drm_schedule_repaint(comp);
+   } else if (keycode == KEY_ESC) {
+      lk->pin_mode = false;
+      lk->pin_len = 0;
+      lk->pin_buf[0] = '\0';
+      silex_drm_schedule_repaint(comp);
+   }
+}

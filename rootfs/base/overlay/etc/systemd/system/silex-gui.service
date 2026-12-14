@@ -1,0 +1,19 @@
+[Unit]
+Description=Silex Mobile GUI (Material You Wayland Compositor on PowerVR GE8320)
+After=systemd-user-sessions.service local-fs.target silex-usb-net.service
+Conflicts=getty@tty1.service greetd.service
+
+[Service]
+Type=simple
+ExecStart=/opt/silex-gui/start-silex.sh
+StandardInput=tty
+StandardOutput=journal
+StandardError=journal
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

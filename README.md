@@ -1,61 +1,63 @@
-# Redmi 9A — kernel 7.1 mainline
+# Silex Linux — Redmi 9A (`dandelion`) Mainline Linux 7.1
 
-主线 7.1 内核移植 + Ubuntu (Phosh) 根文件系统 + Mesa PowerVR Vulkan / Wayland 合成器的项目工作区。
-内核源码本体在 WSL：`~/AI_Project/Redmi_9A/kernel_7.1_mainline`（独立 git 树）。
+Redmi 9A（`dandelion` / MediaTek MT6762G / PowerVR GE8320）的主线 Linux 7.1 移植与发行工程工作区，包含内核配置与补丁、Ubuntu 24.04 ARM64 根文件系统（Phosh 日常基线 / Plasma Mobile 与 GNOME Mobile 构建配置）、Mesa PowerVR Vulkan / 自研 Wayland 合成器及 TWRP 刷机包构建脚本。
+
+> 文档总导航见 **[`docs/README.md`](docs/README.md)**；硬件状态事实基线见 **[`docs/STATUS.md`](docs/STATUS.md)**；刷写与救援见 **[`docs/FLASHING.md`](docs/FLASHING.md)**。
 
 ## 目录结构
 
 | 目录 | 内容 |
 |---|---|
-| `kernel/` | `configs/` 内核配置、`patches/` 补丁快照、`modules/` 树外模块源码 |
-| `device/dandelion/` | 设备声明：dts/audio/firmware.manifest/deviceinfo（骨架） |
-| `rootfs/` | `ubuntu/`（packages/overlay/build 脚本骨架）、`rescue/` |
-| `src/` | 自研源码：`pvr64/`、`wayland/`（vk_wl/vk_kms2 等） |
-| `installer/` | `linux/` 构建/刷写脚本、`windows/` 串口/Windows 工具 |
-| `tests/` | `device/` 真机 smoke/回归，另有诊断探针在 `scripts/probes/` |
-| `releases/` | 版本清单、校验和、变更日志（骨架） |
-| `docs/` | `STATUS.md`、`FLASHING.md`、`porting/`、`audits/`、`项目构思.txt` |
-| `scripts/` | 通用辅助脚本、`probes/` 诊断探针 |
-| `data/` | 静态数据：`dts/`、`fw/`、`keys/`、`assets/`、`backups/`（私钥不入库） |
-| `dist/` | 构建产物（gitignored） |
-| `logs/` | 运行/诊断日志（gitignored） |
-| `archive/` | 历史归档 |
-| `artifacts/` | 设备端二进制/运行时归档 |
-| `ubuntu/` | Ubuntu rootfs 历史资料/notes 迁移后的剩余内容（逐步收敛到 `rootfs/ubuntu/`） |
+| `kernel/` | `configs/` 内核配置（`dandelion-7.1.config`）、`dts/` 设备树、`patches/` 补丁快照、`modules/` 树外模块、`linux/` 子模块/源码入口 |
+| `kernel_7.1_mainline/` | 本地主线 7.1 内核源码树（WSL 对应 `~/AI_Project/Redmi_9A/kernel_7.1_mainline`） |
+| `boot/` | `bootimg/`（`cmdline.txt` / AVB 参数）、`initramfs/`、`rescue/` 救援引导 |
+| `rootfs/` | `base/`（`build-rootfs.sh`、包清单、`overlay/`）、`initramfs/`（SquashFS + OverlayFS 启动 `init`）、`audio/`、`systemd/`、`ubuntu/` |
+| `graphics/` | 图形栈与自研源码：`compositor/`（`vk_wl`/`vk_comp`/`vk_kms2`）、`mesa/`、`pvr64/` |
+| `gui/` | **Silex Mobile GUI v0.2.0**：纯 C 原生 Wayland Material You 合成器（`silex-comp`）、Ubuntu 风格终端（`silex-term`）、Gboard 风格虚拟键盘（`silex-kbd`）及动态色彩系统（`common/m3_theme.h`） |
+| `firmware/` | 固件提取脚本（`extract.sh`）与校验清单（`manifest.sha256`） |
+| `installer/` | `linux/build-twrp-zips.sh` 与 `linux/twrp/`（TWRP 安装包与恢复出厂包） |
+| `tools/` | `build/`（bootimg 与各类构建/诊断脚本）、`flash/`（Windows 串口/刷机脚本）、`tests/`（设备端 smoke/Wayland/GPU 回归）、`windows/`（常用 PowerShell 工具） |
+| `docs/` | 项目文档总览、`STATUS.md`、`FLASHING.md`、`porting/` 移植档案、`pvr-reverse/` GPU 逆向记录、`audits/` 可行性审计 |
+| `releases/` | 版本清单、校验和与变更日志（骨架） |
+| `data/` | 静态数据与本地资产（私钥不入库，gitignored） |
+| `dist/` | 构建产物：镜像、rootfs.sqsh、TWRP zip（gitignored） |
+| `logs/` | 真机运行与诊断日志（gitignored） |
+| `archive/` | 历史归档与旧路径映射（如 `REORG-20261123.tsv`） |
+| `ubuntu/` | 历史 Ubuntu 资料迁移后的遗留目录（逐步收敛至 `rootfs/`） |
 
-## 常用
+## 常用命令
 
 ```bash
-make help     # 查看命令
-make check    # bash -n 检查所有 shell 脚本
+make help                                   # 查看可用命令
+make check                                  # bash -n 检查脚本语法
+sudo bash rootfs/base/build-rootfs.sh       # 构建 Ubuntu 24.04 ARM64 rootfs.sqsh（含 /opt/silex-gpu 隔离槽）
+bash installer/linux/build-twrp-zips.sh     # 打包 TWRP 安装包与 factory-reset 包到 dist/releases/
 ```
 
-## 当前状态（FACT，2026-11-26）
+## 当前状态（v0.2.0，2026-12-14）
 
-> 详细状态见 **`docs/STATUS.md`**；全项目技术存档见 **`docs/porting/PROJECT-ARCHIVE.md`**；
-> 合成器/Wayland 见 **`docs/porting/COMPOSITOR-PORT.md`**。
+> 详细状态见 **[`docs/STATUS.md`](docs/STATUS.md)**；发行说明见 **[`releases/v0.2.0.md`](releases/v0.2.0.md)**；全项目技术存档见 **[`docs/porting/PROJECT-ARCHIVE.md`](docs/porting/PROJECT-ARCHIVE.md)**。
 
-- 设备：Redmi 9A dandelion / MT6762G / PowerVR GE8320（BVNC 22.87.104.18）/ DDK 1.13@5776728
-- 内核：主线 7.1（WSL `~/AI_Project/Redmi_9A/kernel_7.1_mainline`），配置 `kernel/kernel/configs/dandelion-7.1.config`
-- 显示/触摸/音频/充电基础：已工作（见 `docs/STATUS.md`）
-- GPU：`pvrsrvkm.ko` + Mesa Vulkan（PowerVR）可运行；绘制、depth/blend、纹理、几何尺寸通过回归
-- 零拷贝合成：`vk_kms2` 连续 DRM dumb buffer → Vulkan 渲染 → KMS 扫描，720×1600 @ 58.4 fps（vsync）
-- 多层合成器：`vk_comp`，8/16 层 alpha/scissor，58.4 fps
-- Wayland 合成器：`vk_wl`（`wl_compositor`/`wl_shm`/`xdg_wm_base`/`wl_seat` pointer+keyboard/`wl_output`/`zwp_linux_dmabuf_v1`）
-  - shm BGRA→RGBA 上传、单平面 LINEAR dma-buf 导入、damage 裁剪上传 + per-slot 累积 + 局部重绘、空闲停刷
-  - keyboard：evdev + 内嵌 us xkb keymap，uinput 端到端验证通过（FACT）
-- 已知差距：3D 全屏 720×1600 约 3.05 ms vs 厂商 1.96 ms（HYPOTHESIS：仍有 GPU 侧开销）；Wayland 无 popup/drag-data/tiled modifier；未跑真实终端/GTK 客户端
+- 设备：Redmi 9A `dandelion` / MT6762G / PowerVR GE8320（BVNC `22.87.104.18`）
+- 内核：主线 7.1，配置 `kernel/configs/dandelion-7.1.config`，Atomic KMS `720×1600@60Hz`
+- 显示/触摸/音频/背光/音量键/电源键/双击唤醒（DT2W）/充电基础：已工作
+- GPU：开源自研硬化 Mesa Gallium PowerVR 原生 OpenGL ES 3.0 驱动（`/opt/silex-gpu/pvr-gles2`，零闭源用户态 blob）
+- 移动桌面（**Silex Mobile GUI v0.2.0**）：纯 C 原生 Wayland Material You (M3) 合成器 `silex-comp` + Ubuntu 风格多标签终端 `silex-term` + Gboard 风格 M3 虚拟键盘 `silex-kbd`，开机通过 `silex-gui.service` 直接拉起
+  - 支持 4 套 M3 动态配色（Pixel Blue / Sage Green / Terracotta / Lavender）控制中心一键热切换
+  - 支持 `360dp` 逻辑缩放适配 Ubuntu GTK4/Qt/Wayland 应用、预测性返回边缘指示器、锁屏非对称便当盒 CPU/GPU/RAM 硬件监控与 PIN 形变动画、息屏前强制锁屏安全机制
 
 ## 下一步建议
 
-1. 用真实 Wayland 客户端（foot/GTK 等）验证 keyboard、dma-buf、damage 行为；缺客户端时先交叉编译最小客户端。
-2. 补 Wayland 缺口：按需 `wl_data_device`/剪贴板、popup 约束、更多 buffer 格式（在 Mesa PVR 能力范围内）。
-3. 继续 GPU 性能：定位 3.05 ms vs 1.96 ms 的剩余差距（保持 FACT/HYPOTHESIS 分级）。
-4. 系统侧：USB Host VBUS、热管理、挂起/唤醒 PM 审计、音频收尾（见 `docs/STATUS.md`）。
+1. 固化单一稳定基线的 release manifest，补齐真机自动化 smoke test（v0.1 Developer Phone 门槛）。
+2. 用真实 Wayland 客户端（foot/GTK 等）验证 `vk_wl` 键盘、dma-buf 与 damage 行为；按需补 `wl_data_device`/popup。
+3. 继续排查 Mesa 3.05 ms vs 厂商 1.96 ms 的剩余性能差距与 `RGXAlignmentCheck` 告警。
+4. 系统侧收尾：补 `bq256xx` OTG regulator 打通 USB Host VBUS、加 MT6765 thermal zone、做 suspend/resume PM 审计、音频收敛到 UCM2 并验证麦克风。
 
-## 归档
+## 归档与索引
 
+- `docs/README.md`：全仓库文档总导航
+- `docs/项目总览.txt`：项目定位、v0.1 验收标准与发布纪律
 - `docs/porting/PROJECT-ARCHIVE.md`：全项目技术存档（权威）
 - `docs/porting/COMPOSITOR-PORT.md`：合成器/Wayland 细节与验证记录
-- `kernel/patches/`：Mesa/内核补丁快照
-- `archive/REORG-20261123.tsv`：标准化旧→新路径映射
+- `kernel/patches/`：内核与驱动补丁快照
+- `archive/REORG-20261123.tsv`：旧→新路径映射记录

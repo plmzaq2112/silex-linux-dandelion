@@ -1,0 +1,728 @@
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "silex.h"
+
+/* =========================================================================
+ * System Telemetry (Battery, Backlight, Wi-Fi, Memory, Wall Clock)
+ * ========================================================================= */
+static bool
+read_int_file(const char *path, int *out)
+{
+   FILE *f = fopen(path, "r");
+   if (!f) return false;
+   int v = 0;
+   bool ok = (fscanf(f, "%d", &v) == 1);
+   fclose(f);
+   if (ok) *out = v;
+   return ok;
+}
+
+static void
+detect_backlight(struct silex_telemetry *t)
+{
+   if (t->backlight_path[0]) return;
+   DIR *d = opendir("/sys/class/backlight");
+   if (!d) return;
+   struct dirent *de;
+   while ((de = readdir(d)) != NULL) {
+      if (de->d_name[0] == '.') continue;
+      char maxp[320];
+      snprintf(maxp, sizeof(maxp), "/sys/class/backlight/%.64s/max_brightness", de->d_name);
+      int mx = 0;
+      if (read_int_file(maxp, &mx) && mx > 0) {
+         snprintf(t->backlight_path, sizeof(t->backlight_path),
+                  "/sys/class/backlight/%.64s/brightness", de->d_name);
+         t->brightness_max = mx;
+         break;
+      }
+   }
+   closedir(d);
+}
+
+void
+silex_shell_poll_telemetry(struct silex_compositor *comp)
+{
+   struct silex_telemetry *t = &comp->telemetry;
+
+   /* Clock HH:MM + Date */
+   time_t now = time(NULL);
+   struct tm tm_now;
+   if (localtime_r(&now, &tm_now)) {
+      snprintf(t->clock_str, sizeof(t->clock_str), "%02d:%02d", tm_now.tm_hour, tm_now.tm_min);
+      strftime(t->date_str, sizeof(t->date_str), "%A, %b %d", &tm_now);
+   } else {
+      snprintf(t->clock_str, sizeof(t->clock_str), "00:00");
+      snprintf(t->date_str, sizeof(t->date_str), "Silex OS");
+   }
+
+   /* Battery */
+   int cap = -1;
+   if (read_int_file("/sys/class/power_supply/battery/capacity", &cap) ||
+       read_int_file("/sys/class/power_supply/BAT0/capacity", &cap)) {
+      t->battery_pct = cap;
+   }
+   FILE *bf = fopen("/sys/class/power_supply/battery/status", "r");
+   if (bf) {
+      char buf[32] = { 0 };
+      if (fgets(buf, sizeof(buf), bf))
+         t->charging = (strncmp(buf, "Charging", 8) == 0 || strncmp(buf, "Full", 4) == 0);
+      fclose(bf);
+   }
+
+   /* Backlight */
+   detect_backlight(t);
+   if (t->backlight_path[0] && t->brightness_max > 0) {
+      int cur = 0;
+      if (read_int_file(t->backlight_path, &cur)) {
+         int pct = (cur * 100) / t->brightness_max;
+         if (pct < 1) pct = 1;
+         if (pct > 100) pct = 100;
+         t->brightness_pct = pct;
+      }
+   } else if (t->brightness_pct == 0) {
+      t->brightness_pct = 70;
+   }
+
+   /* Wi-Fi state */
+   FILE *wf = fopen("/sys/class/net/wlan0/operstate", "r");
+   if (wf) {
+      char buf[32] = { 0 };
+      if (fgets(buf, sizeof(buf), wf))
+         t->wifi_on = (strncmp(buf, "up", 2) == 0);
+      fclose(wf);
+   } else {
+      t->wifi_on = false;
+   }
+
+   /* Memory MB */
+   FILE *mf = fopen("/proc/meminfo", "r");
+   if (mf) {
+      char line[128];
+      long total_kb = 0, avail_kb = 0;
+      while (fgets(line, sizeof(line), mf)) {
+         if (strncmp(line, "MemTotal:", 9) == 0)
+            sscanf(line + 9, "%ld", &total_kb);
+         else if (strncmp(line, "MemAvailable:", 13) == 0)
+            sscanf(line + 13, "%ld", &avail_kb);
+      }
+      fclose(mf);
+      if (total_kb > 0) {
+         t->mem_total_mb = (int)(total_kb / 1024);
+         t->mem_used_mb = (int)((total_kb - avail_kb) / 1024);
+      }
+   }
+
+   /* Per-core CPU usage from /proc/stat (up to 8 cores on MT6762G) */
+   FILE *sf = fopen("/proc/stat", "r");
+   if (sf) {
+      char line[256];
+      int ncores = 0, sum = 0;
+      while (fgets(line, sizeof(line), sf)) {
+         if (strncmp(line, "cpu", 3) == 0 && isdigit((unsigned char)line[3])) {
+            int cid = atoi(line + 3);
+            if (cid < 0 || cid >= 8) continue;
+            unsigned long long u=0, n=0, s=0, id=0, io=0, irq=0, sirq=0, st=0;
+            sscanf(line + 4, "%*s %llu %llu %llu %llu %llu %llu %llu %llu",
+                   &u, &n, &s, &id, &io, &irq, &sirq, &st);
+            /* If single-digit core id, line+4 starts with space so re-parse cleanly */
+            char *sp = strchr(line, ' ');
+            if (sp)
+               sscanf(sp, "%llu %llu %llu %llu %llu %llu %llu %llu",
+                      &u, &n, &s, &id, &io, &irq, &sirq, &st);
+            uint64_t idle = id + io;
+            uint64_t tot  = u + n + s + idle + irq + sirq + st;
+            if (t->prev_cpu_tot[cid] > 0 && tot > t->prev_cpu_tot[cid]) {
+               uint64_t dt = tot - t->prev_cpu_tot[cid];
+               uint64_t di = idle - t->prev_cpu_idle[cid];
+               int pct = (int)(((dt - di) * 100ULL) / dt);
+               if (pct < 0) pct = 0;
+               if (pct > 100) pct = 100;
+               t->cpu_pct[cid] = pct;
+            }
+            t->prev_cpu_tot[cid] = tot;
+            t->prev_cpu_idle[cid] = idle;
+            if (cid + 1 > ncores) ncores = cid + 1;
+         }
+      }
+      fclose(sf);
+      if (ncores > 0) {
+         t->cpu_cores = ncores;
+         for (int i = 0; i < ncores; i++) sum += t->cpu_pct[i];
+         t->cpu_avg = sum / ncores;
+      }
+   }
+   t->gpu_mhz = 390; /* Stock PowerVR GE8320 clock */
+}
+
+void
+silex_shell_set_brightness(struct silex_compositor *comp, int pct)
+{
+   struct silex_telemetry *t = &comp->telemetry;
+   if (pct < 5) pct = 5;
+   if (pct > 100) pct = 100;
+   t->brightness_pct = pct;
+   detect_backlight(t);
+   if (t->backlight_path[0] && t->brightness_max > 0) {
+      int val = (pct * t->brightness_max) / 100;
+      if (val < 1) val = 1;
+      FILE *f = fopen(t->backlight_path, "w");
+      if (f) {
+         fprintf(f, "%d\n", val);
+         fclose(f);
+      }
+   }
+   silex_drm_schedule_repaint(comp);
+}
+
+void
+silex_shell_set_volume(struct silex_compositor *comp, int pct, bool show_hud)
+{
+   if (pct < 0) pct = 0;
+   if (pct > 100) pct = 100;
+   comp->telemetry.volume_pct = pct;
+   if (show_hud)
+      comp->vol_hud_until_ms = silex_now_msec() + 2200U;
+
+   if (fork() == 0) {
+      char cmd[160];
+      snprintf(cmd, sizeof(cmd),
+               "wpctl set-volume @DEFAULT_AUDIO_SINK@ %d%% 2>/dev/null; "
+               "amixer -q sset Master %d%% unmute 2>/dev/null || true",
+               pct, pct);
+      execl("/bin/sh", "sh", "-c", cmd, (char *)NULL);
+      _exit(0);
+   }
+   silex_drm_schedule_repaint(comp);
+}
+
+void
+silex_shell_adjust_volume(struct silex_compositor *comp, int delta)
+{
+   silex_shell_set_volume(comp, comp->telemetry.volume_pct + delta, true);
+}
+
+void
+silex_shell_cycle_theme(struct silex_compositor *comp)
+{
+   comp->theme_idx = (comp->theme_idx + 1) % M3_THEME_COUNT;
+   m3_theme_save_idx(comp->theme_idx);
+   fprintf(stderr, "[silex-ui] Material You theme switched -> %s (%d)\n",
+           m3_theme_get(comp->theme_idx)->name, comp->theme_idx);
+   silex_drm_schedule_repaint(comp);
+}
+
+static int
+telemetry_timer_cb(void *data)
+{
+   struct silex_compositor *comp = data;
+   char prev_clk[16];
+   int prev_bat = comp->telemetry.battery_pct;
+   memcpy(prev_clk, comp->telemetry.clock_str, sizeof(prev_clk));
+   silex_shell_poll_telemetry(comp);
+   if (strcmp(prev_clk, comp->telemetry.clock_str) != 0 ||
+       prev_bat != comp->telemetry.battery_pct ||
+       comp->l3_mode == SILEX_L3_CONTROL ||
+       comp->is_locked) {
+      silex_drm_schedule_repaint(comp);
+   }
+   wl_event_source_timer_update(comp->telemetry_timer, comp->is_locked ? 1000 : 5000);
+   return 0;
+}
+
+/* =========================================================================
+ * L3 App Dock (.desktop scanner + built-in quick launchers)
+ * ========================================================================= */
+static void
+add_dock_app(struct silex_compositor *comp, const char *name, const char *cmd,
+             float r, float g, float b)
+{
+   if (comp->dock_count >= SILEX_MAX_DOCK_APPS) return;
+   struct silex_dock_app *a = &comp->dock_apps[comp->dock_count++];
+   snprintf(a->name, sizeof(a->name), "%s", name);
+   snprintf(a->exec_cmd, sizeof(a->exec_cmd), "%s", cmd);
+   a->r = r; a->g = g; a->b = b;
+}
+
+static void
+scan_desktop_apps(struct silex_compositor *comp)
+{
+   comp->dock_count = 0;
+   /* Built-in native Silex launchers */
+   add_dock_app(comp, "Terminal",   "/opt/silex-gui/silex-term",               0.14f, 0.34f, 0.56f);
+   add_dock_app(comp, "GLES3 Demo", "/opt/silex-gui/gles3-client 600",         0.20f, 0.46f, 0.36f);
+   add_dock_app(comp, "Keyboard",   "__TOGGLE_KBD__",                          0.34f, 0.26f, 0.52f);
+   add_dock_app(comp, "Control",    "__OPEN_CONTROL__",                        0.48f, 0.30f, 0.16f);
+
+   static const float palette[6][3] = {
+      { 0.18f, 0.34f, 0.50f }, { 0.24f, 0.42f, 0.32f }, { 0.42f, 0.26f, 0.44f },
+      { 0.46f, 0.32f, 0.20f }, { 0.18f, 0.40f, 0.46f }, { 0.36f, 0.24f, 0.28f },
+   };
+
+   DIR *d = opendir("/usr/share/applications");
+   if (!d) return;
+   struct dirent *de;
+   int color_idx = 0;
+   while ((de = readdir(d)) != NULL && comp->dock_count < SILEX_MAX_DOCK_APPS) {
+      size_t len = strlen(de->d_name);
+      if (len < 9 || strcmp(de->d_name + len - 8, ".desktop") != 0)
+         continue;
+      char path[320];
+      snprintf(path, sizeof(path), "/usr/share/applications/%s", de->d_name);
+      FILE *f = fopen(path, "r");
+      if (!f) continue;
+      char line[256], name[64] = { 0 }, exec[192] = { 0 };
+      bool nodisp = false, in_entry = false;
+      while (fgets(line, sizeof(line), f)) {
+         char *nl = strpbrk(line, "\r\n");
+         if (nl) *nl = '\0';
+         if (line[0] == '[') {
+            in_entry = (strcmp(line, "[Desktop Entry]") == 0);
+            continue;
+         }
+         if (!in_entry) continue;
+         if (strncmp(line, "Name=", 5) == 0 && !name[0])
+            snprintf(name, sizeof(name), "%.63s", line + 5);
+         else if (strncmp(line, "Exec=", 5) == 0 && !exec[0]) {
+            snprintf(exec, sizeof(exec), "%.191s", line + 5);
+            /* Strip desktop field codes (%u, %U, %f, %F) */
+            char *p = strstr(exec, " %");
+            if (p) *p = '\0';
+         } else if (strcmp(line, "NoDisplay=true") == 0 || strcmp(line, "Hidden=true") == 0) {
+            nodisp = true;
+         }
+      }
+      fclose(f);
+      if (!nodisp && name[0] && exec[0]) {
+         const float *c = palette[color_idx++ % 6];
+         add_dock_app(comp, name, exec, c[0], c[1], c[2]);
+      }
+   }
+   closedir(d);
+}
+
+static void
+launch_dock_app(struct silex_compositor *comp, const struct silex_dock_app *app)
+{
+   if (strcmp(app->exec_cmd, "__TOGGLE_KBD__") == 0) {
+      comp->l3_mode = SILEX_L3_NONE;
+      silex_shell_set_kbd_visible(comp, !comp->kbd_visible);
+      return;
+   }
+   if (strcmp(app->exec_cmd, "__OPEN_CONTROL__") == 0) {
+      comp->l3_mode = SILEX_L3_CONTROL;
+      silex_shell_poll_telemetry(comp);
+      silex_drm_schedule_repaint(comp);
+      return;
+   }
+   if (strcmp(app->exec_cmd, "/opt/silex-gui/silex-term") == 0 && comp->l0_surface) {
+      comp->l3_mode = SILEX_L3_NONE;
+      silex_shell_set_focus(comp, comp->l0_surface);
+      return;
+   }
+   comp->l3_mode = SILEX_L3_NONE;
+   silex_drm_schedule_repaint(comp);
+
+   if (fork() == 0) {
+      setsid();
+      setenv("WAYLAND_DISPLAY", comp->socket_name, 1);
+      setenv("EGL_PLATFORM", "wayland", 1);
+      setenv("GDK_BACKEND", "wayland", 1);
+      setenv("QT_QPA_PLATFORM", "wayland", 1);
+      setenv("SDL_VIDEODRIVER", "wayland", 1);
+      setenv("MOZ_ENABLE_WAYLAND", "1", 1);
+      setenv("ELECTRON_OZONE_PLATFORM_HINT", "wayland", 1);
+      setenv("GSK_RENDERER", "gl", 1);
+      setenv("GDK_DISABLE", "vulkan", 1);
+      setenv("GDK_SCALE", "1", 1);
+      setenv("QT_SCALE_FACTOR", "1", 1);
+      execl("/bin/sh", "sh", "-c", app->exec_cmd, (char *)NULL);
+      _exit(127);
+   }
+}
+
+/* =========================================================================
+ * L3 Notifications Unix DGRAM receiver ($XDG_RUNTIME_DIR/silex-notify.sock)
+ * ========================================================================= */
+static void
+push_notif(struct silex_compositor *comp, const char *title, const char *body)
+{
+   if (comp->notif_count < SILEX_MAX_NOTIFS)
+      comp->notif_count++;
+   for (int i = comp->notif_count - 1; i > 0; i--)
+      comp->notifs[i] = comp->notifs[i - 1];
+
+   snprintf(comp->notifs[0].title, sizeof(comp->notifs[0].title), "%s", title);
+   snprintf(comp->notifs[0].body, sizeof(comp->notifs[0].body), "%s", body);
+   snprintf(comp->notifs[0].time_str, sizeof(comp->notifs[0].time_str), "%s",
+            comp->telemetry.clock_str[0] ? comp->telemetry.clock_str : "now");
+   silex_drm_schedule_repaint(comp);
+}
+
+static int
+notif_fd_cb(int fd, uint32_t mask, void *data)
+{
+   (void)mask;
+   struct silex_compositor *comp = data;
+   char buf[256];
+   ssize_t n;
+   while ((n = recv(fd, buf, sizeof(buf) - 1, MSG_DONTWAIT)) > 0) {
+      buf[n] = '\0';
+      char *nl = strpbrk(buf, "\r\n");
+      if (nl) *nl = '\0';
+      char *sep = strchr(buf, '|');
+      if (sep) {
+         *sep = '\0';
+         push_notif(comp, buf, sep + 1);
+      } else {
+         push_notif(comp, "System", buf);
+      }
+   }
+   return 0;
+}
+
+/* =========================================================================
+ * Critically-Damped Spring Physics Animator (silky 60fps, 0 idle redraws)
+ * ========================================================================= */
+static bool
+spring_step(float *pos, float *vel, float target, float dt)
+{
+   const float stiffness = 300.0f; /* smooth continuous 60fps glide */
+   const float damping   = 34.6f;  /* critical damping */
+   float force = (target - *pos) * stiffness - (*vel) * damping;
+   *vel += force * dt;
+   *pos += (*vel) * dt;
+   if (*pos < 0.0f) { *pos = 0.0f; if (*vel < 0.0f) *vel = 0.0f; }
+   if (*pos > 1.0f) { *pos = 1.0f; if (*vel > 0.0f) *vel = 0.0f; }
+   if (fabsf(*pos - target) < 0.004f && fabsf(*vel) < 0.02f) {
+      *pos = target;
+      *vel = 0.0f;
+      return false;
+   }
+   return true;
+}
+
+bool
+silex_shell_tick_anim(struct silex_compositor *comp)
+{
+   uint32_t now = silex_now_msec();
+   uint32_t dt_ms = (comp->anim.last_ms && now > comp->anim.last_ms) ? (now - comp->anim.last_ms) : 16;
+   if (dt_ms > 66) dt_ms = 66; /* never slow-mo on occasional 33ms frames */
+   comp->anim.last_ms = now;
+   float dt = (float)dt_ms / 1000.0f;
+
+   float kbd_tgt = (comp->kbd_visible && comp->l2_surface) ? 1.0f : 0.0f;
+   float l3_tgt  = (comp->l3_mode != SILEX_L3_NONE) ? 1.0f : 0.0f;
+   float ov_tgt  = comp->overview_active ? 1.0f : 0.0f;
+
+   if (comp->l3_mode != SILEX_L3_NONE)
+      comp->anim.last_l3_mode = comp->l3_mode;
+
+   bool b1 = spring_step(&comp->anim.kbd_pos,  &comp->anim.kbd_vel,  kbd_tgt, dt);
+   bool b2 = spring_step(&comp->anim.l3_alpha, &comp->anim.l3_vel,   l3_tgt,  dt);
+   bool b3 = spring_step(&comp->anim.ov_alpha, &comp->anim.ov_vel,   ov_tgt,  dt);
+   bool b4 = false;
+   if (comp->vol_hud_until_ms) {
+      if (now < comp->vol_hud_until_ms) b4 = true;
+      else comp->vol_hud_until_ms = 0;
+   }
+   if (comp->is_locked) {
+      if (comp->lock.press_until_ms && now < comp->lock.press_until_ms) b4 = true;
+      else comp->lock.pressed_key = -1;
+      if (comp->lock.error_flash_ms && now < comp->lock.error_flash_ms) b4 = true;
+      for (int i = 0; i < comp->lock.pin_len && i < 8; i++) {
+         if (now - comp->lock.dot_pop_ms[i] < 180U) b4 = true;
+      }
+   }
+   bool busy = b1 || b2 || b3 || b4;
+   comp->anim.active = busy;
+   if (!busy)
+      comp->anim.last_ms = 0;
+   return busy;
+}
+
+/* =========================================================================
+ * L1 Overview & L3 Overlay Touch Interaction
+ * ========================================================================= */
+bool
+silex_shell_ui_touch_down(struct silex_compositor *comp, double x, double y)
+{
+   uint32_t W = comp->transform.phys_w;
+   uint32_t H = comp->transform.phys_h;
+   uint32_t top = comp->safe_area.top_px;
+   uint32_t bot = comp->safe_area.bottom_px;
+
+   /* 0. Power Menu Modal (highest priority, even above Lock Screen) */
+   if (comp->power_menu_active) {
+      double mw = 540.0, mx = ((double)W - mw) * 0.5;
+      double mh = 510.0, my = ((double)H - mh) * 0.5;
+      if (x < mx || x > mx + mw || y < my || y > my + mh) {
+         comp->power_menu_active = false;
+         silex_drm_schedule_repaint(comp);
+         return true;
+      }
+      double by = my + 92.0;
+      for (int i = 0; i < 4; i++) {
+         double ry = by + (double)i * 100.0;
+         if (y >= ry && y <= ry + 84.0) {
+            comp->power_menu_active = false;
+            silex_drm_schedule_repaint(comp);
+            if (i == 0) {
+               /* Power Off */
+               if (fork() == 0) { execl("/bin/sh", "sh", "-c", "systemctl poweroff || poweroff -f", (char *)NULL); _exit(0); }
+            } else if (i == 1) {
+               /* Reboot */
+               if (fork() == 0) { execl("/bin/sh", "sh", "-c", "systemctl reboot || reboot -f", (char *)NULL); _exit(0); }
+            } else if (i == 2) {
+               /* Reboot to Recovery */
+               if (fork() == 0) { execl("/bin/sh", "sh", "-c", "reboot recovery", (char *)NULL); _exit(0); }
+            }
+            return true;
+         }
+      }
+      return true;
+   }
+
+   /* 1. L3 Control Center (Material You Quick Settings) */
+   if (comp->l3_mode == SILEX_L3_CONTROL) {
+      double px = 24.0, pw = (double)W - 48.0;
+      double py = (double)top + 20.0;
+      /* Brightness capsule slider: y in [py+122 .. py+204] */
+      if (x >= px + 24.0 && x <= px + pw - 24.0 && y >= py + 122.0 && y <= py + 204.0) {
+         comp->dragging_brightness = true;
+         int pct = (int)(((x - (px + 24.0)) / (pw - 48.0)) * 100.0);
+         silex_shell_set_brightness(comp, pct);
+         return true;
+      }
+      /* Volume capsule slider: y in [py+214 .. py+296] */
+      if (x >= px + 24.0 && x <= px + pw - 24.0 && y >= py + 214.0 && y <= py + 296.0) {
+         comp->dragging_volume = true;
+         int pct = (int)(((x - (px + 24.0)) / (pw - 48.0)) * 100.0);
+         silex_shell_set_volume(comp, pct, false);
+         return true;
+      }
+      /* 6 M3 Large Pill Quick Toggle Tiles (2x3 grid): y in [py+316 .. py+692] */
+      if (y >= py + 316.0 && y <= py + 692.0 && x >= px + 20.0 && x <= px + pw - 20.0) {
+         int col = (x < (double)W * 0.5) ? 0 : 1;
+         int row = (int)((y - (py + 316.0)) / 128.0);
+         if (row < 0) row = 0;
+         if (row > 2) row = 2;
+         int idx = row * 2 + col;
+         if (idx == 0) {
+            /* Wi-Fi toggle */
+            const char *cmd = comp->telemetry.wifi_on
+               ? "nmcli radio wifi off 2>/dev/null || ip link set wlan0 down 2>/dev/null"
+               : "nmcli radio wifi on 2>/dev/null || ip link set wlan0 up 2>/dev/null";
+            if (fork() == 0) { execl("/bin/sh", "sh", "-c", cmd, (char *)NULL); _exit(0); }
+            comp->telemetry.wifi_on = !comp->telemetry.wifi_on;
+            silex_drm_schedule_repaint(comp);
+         } else if (idx == 1) {
+            /* Keyboard toggle */
+            comp->l3_mode = SILEX_L3_NONE;
+            silex_shell_set_kbd_visible(comp, !comp->kbd_visible);
+         } else if (idx == 2) {
+            /* Live Material You Theme Seed Switcher */
+            silex_shell_cycle_theme(comp);
+         } else if (idx == 3) {
+            /* Power Options Menu */
+            comp->l3_mode = SILEX_L3_NONE;
+            comp->power_menu_active = true;
+            silex_drm_schedule_repaint(comp);
+         } else if (idx == 4) {
+            /* Display Sleep (Lock-Before-Sleep enforced in silex_drm_set_power) */
+            comp->l3_mode = SILEX_L3_NONE;
+            silex_drm_set_power(comp, false);
+         } else if (idx == 5) {
+            /* Lock Screen (L5) */
+            silex_lock_engage(comp);
+         }
+         return true;
+      }
+      /* Tap outside card closes L3 */
+      if (y > py + 724.0) {
+         comp->l3_mode = SILEX_L3_NONE;
+         silex_drm_schedule_repaint(comp);
+      }
+      return true;
+   }
+
+   /* 2. L3 Notification Center */
+   if (comp->l3_mode == SILEX_L3_NOTIF) {
+      double py = (double)top + 24.0;
+      /* One-handed bottom-right M3 Tonal Clear All pill */
+      if (comp->notif_count > 0 &&
+          x >= (double)W - 236.0 && x <= (double)W - 28.0 &&
+          y >= (double)(H - bot) - 110.0 && y <= (double)(H - bot) - 30.0) {
+         comp->notif_count = 0;
+         silex_drm_schedule_repaint(comp);
+         return true;
+      }
+      /* Tap individual notification card to dismiss */
+      double cy = py + 104.0;
+      for (int i = 0; i < comp->notif_count && i < 6; i++) {
+         if (y >= cy && y <= cy + 124.0 && x >= 24.0 && x <= (double)W - 24.0) {
+            for (int j = i; j < comp->notif_count - 1; j++)
+               comp->notifs[j] = comp->notifs[j + 1];
+            comp->notif_count--;
+            silex_drm_schedule_repaint(comp);
+            return true;
+         }
+         cy += 138.0;
+      }
+      /* Tap outside closes */
+      comp->l3_mode = SILEX_L3_NONE;
+      silex_drm_schedule_repaint(comp);
+      return true;
+   }
+
+   /* 3. L3 App Dock */
+   if (comp->l3_mode == SILEX_L3_DOCK) {
+      double dock_h = 620.0;
+      double dock_y = (double)(H - bot) - dock_h;
+      if (y < dock_y) {
+         comp->l3_mode = SILEX_L3_NONE;
+         silex_drm_schedule_repaint(comp);
+         return true;
+      }
+      int cols = 3;
+      double pad = 24.0;
+      double cw = ((double)W - pad * 2.0) / (double)cols;
+      double ch = 132.0;
+      double gy = dock_y + 84.0;
+      int col = (int)((x - pad) / cw);
+      int row = (int)((y - gy) / ch);
+      if (col >= 0 && col < cols && row >= 0 && row < 4) {
+         int idx = row * cols + col;
+         if (idx >= 0 && idx < comp->dock_count) {
+            launch_dock_app(comp, &comp->dock_apps[idx]);
+            return true;
+         }
+      }
+      return true;
+   }
+
+   /* 4. L1 Overview (Task Switcher) */
+   if (comp->overview_active) {
+      struct silex_surface *cards[16];
+      int n = 0;
+      if (comp->l0_surface && comp->l0_surface->mapped)
+         cards[n++] = comp->l0_surface;
+      struct silex_surface *s;
+      wl_list_for_each(s, &comp->surfaces, link) {
+         if (s->mapped && s->layer == SILEX_LAYER_L1_APP && n < 16)
+            cards[n++] = s;
+      }
+      double pad = 28.0;
+      double cw = ((double)W - pad * 3.0) * 0.5;
+      double ch = 420.0;
+      double gy = (double)top + 96.0;
+      for (int i = 0; i < n; i++) {
+         int col = i % 2, row = i / 2;
+         double cx = pad + col * (cw + pad);
+         double cy = gy + row * (ch + pad);
+         if (x >= cx && x <= cx + cw && y >= cy && y <= cy + ch) {
+            /* Top-right close [X] button on L1 cards (never L0) */
+            if (cards[i]->layer == SILEX_LAYER_L1_APP &&
+                x >= cx + cw - 68.0 && y <= cy + 68.0) {
+               silex_shell_close_surface(cards[i]);
+               silex_drm_schedule_repaint(comp);
+               return true;
+            }
+            comp->overview_active = false;
+            silex_shell_set_focus(comp, cards[i]);
+            silex_shell_relayout(comp);
+            return true;
+         }
+      }
+      comp->overview_active = false;
+      silex_drm_schedule_repaint(comp);
+      return true;
+   }
+
+   return false;
+}
+
+bool
+silex_shell_ui_touch_motion(struct silex_compositor *comp, double x, double y)
+{
+   (void)y;
+   if (comp->dragging_brightness && comp->l3_mode == SILEX_L3_CONTROL) {
+      double px = 28.0, pw = (double)comp->transform.phys_w - 56.0;
+      int pct = (int)(((x - (px + 24.0)) / (pw - 48.0)) * 100.0);
+      silex_shell_set_brightness(comp, pct);
+      return true;
+   }
+   if (comp->dragging_volume && comp->l3_mode == SILEX_L3_CONTROL) {
+      double px = 28.0, pw = (double)comp->transform.phys_w - 56.0;
+      int pct = (int)(((x - (px + 24.0)) / (pw - 48.0)) * 100.0);
+      silex_shell_set_volume(comp, pct, false);
+      return true;
+   }
+   return (comp->l3_mode != SILEX_L3_NONE || comp->overview_active || comp->power_menu_active);
+}
+
+bool
+silex_shell_ui_touch_up(struct silex_compositor *comp, double x, double y)
+{
+   (void)x; (void)y;
+   if (comp->dragging_brightness || comp->dragging_volume) {
+      comp->dragging_brightness = false;
+      comp->dragging_volume = false;
+      return true;
+   }
+   return (comp->l3_mode != SILEX_L3_NONE || comp->overview_active || comp->power_menu_active);
+}
+
+/* =========================================================================
+ * Init / Fini
+ * ========================================================================= */
+void
+silex_shell_ui_init(struct silex_compositor *comp)
+{
+   comp->notif_fd = -1;
+   comp->telemetry.battery_pct = -1;
+   comp->telemetry.volume_pct = 65;
+   int loaded_theme = m3_theme_load_idx(NULL);
+   comp->theme_idx = (loaded_theme >= 0) ? loaded_theme : 0;
+   m3_theme_save_idx(comp->theme_idx);
+   silex_shell_poll_telemetry(comp);
+   scan_desktop_apps(comp);
+
+   /* Seed 1 welcome notification so Notification Center is immediately testable */
+   push_notif(comp, "Silex Material You", "Pull top-right to switch Dynamic Color themes or adjust volume.");
+
+   comp->telemetry_timer = wl_event_loop_add_timer(comp->loop, telemetry_timer_cb, comp);
+   wl_event_source_timer_update(comp->telemetry_timer, 5000);
+
+   /* Notification Unix DGRAM socket */
+   const char *rdir = getenv("XDG_RUNTIME_DIR");
+   if (!rdir) rdir = "/tmp";
+   struct sockaddr_un sun = { 0 };
+   sun.sun_family = AF_UNIX;
+   snprintf(sun.sun_path, sizeof(sun.sun_path), "%s/%s", rdir, SILEX_NOTIFY_SOCK_NAME);
+   unlink(sun.sun_path);
+   comp->notif_fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+   if (comp->notif_fd >= 0 && bind(comp->notif_fd, (struct sockaddr *)&sun, sizeof(sun)) == 0) {
+      comp->notif_src = wl_event_loop_add_fd(comp->loop, comp->notif_fd, WL_EVENT_READABLE, notif_fd_cb, comp);
+      fprintf(stderr, "[silex-ui] notify socket ready: %s\n", sun.sun_path);
+   }
+}
+
+void
+silex_shell_ui_fini(struct silex_compositor *comp)
+{
+   if (comp->telemetry_timer) wl_event_source_remove(comp->telemetry_timer);
+   if (comp->notif_src) wl_event_source_remove(comp->notif_src);
+   if (comp->notif_fd >= 0) close(comp->notif_fd);
+}

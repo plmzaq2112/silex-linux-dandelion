@@ -413,6 +413,19 @@ bind_quad_vbo(struct silex_gl *gl)
 }
 
 static void
+upload_vbo_unsync(GLuint vbo, const void *data, GLsizeiptr bytes)
+{
+   glBindBuffer(GL_ARRAY_BUFFER, vbo);
+   void *dst = glMapBufferRange(GL_ARRAY_BUFFER, 0, bytes, GL_MAP_WRITE_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
+   if (dst) {
+      memcpy(dst, data, (size_t)bytes);
+      glUnmapBuffer(GL_ARRAY_BUFFER);
+   } else {
+      glBufferSubData(GL_ARRAY_BUFFER, 0, bytes, data);
+   }
+}
+
+static void
 flush_sdf_batch(struct silex_compositor *comp)
 {
    if (g_sdf_vcount <= 0) return;
@@ -420,8 +433,8 @@ flush_sdf_batch(struct silex_compositor *comp)
    glEnable(GL_BLEND);
    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
    glUseProgram(gl->prog_sdf);
-   glBindBuffer(GL_ARRAY_BUFFER, gl->sdf_vbo[gl->vbo_ring_idx]);
-   glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(g_sdf_vcount * (int)sizeof(struct sdf_vtx)), g_sdf_batch);
+   upload_vbo_unsync(gl->sdf_vbo[gl->vbo_ring_idx], g_sdf_batch,
+                     (GLsizeiptr)(g_sdf_vcount * (int)sizeof(struct sdf_vtx)));
    glEnableVertexAttribArray(0);
    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(struct sdf_vtx), (void *)0);
    glEnableVertexAttribArray(1);
@@ -528,8 +541,8 @@ flush_ui_batches(struct silex_compositor *comp)
 
    if (g_icon_vcount > 0) {
       glBindTexture(GL_TEXTURE_2D, gl->icon_tex);
-      glBindBuffer(GL_ARRAY_BUFFER, gl->icon_vbo[gl->vbo_ring_idx]);
-      glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(g_icon_vcount * (int)sizeof(struct glyph_vtx)), g_icon_batch);
+      upload_vbo_unsync(gl->icon_vbo[gl->vbo_ring_idx], g_icon_batch,
+                        (GLsizeiptr)(g_icon_vcount * (int)sizeof(struct glyph_vtx)));
       glEnableVertexAttribArray(0);
       glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(struct glyph_vtx), (void *)0);
       glEnableVertexAttribArray(1);
@@ -542,8 +555,8 @@ flush_ui_batches(struct silex_compositor *comp)
 
    if (g_text_vcount > 0) {
       glBindTexture(GL_TEXTURE_2D, gl->font_tex);
-      glBindBuffer(GL_ARRAY_BUFFER, gl->text_vbo[gl->vbo_ring_idx]);
-      glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(g_text_vcount * (int)sizeof(struct glyph_vtx)), g_text_batch);
+      upload_vbo_unsync(gl->text_vbo[gl->vbo_ring_idx], g_text_batch,
+                        (GLsizeiptr)(g_text_vcount * (int)sizeof(struct glyph_vtx)));
       glEnableVertexAttribArray(0);
       glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(struct glyph_vtx), (void *)0);
       glEnableVertexAttribArray(1);
@@ -556,8 +569,8 @@ flush_ui_batches(struct silex_compositor *comp)
 
    if (g_clock_vcount > 0) {
       glBindTexture(GL_TEXTURE_2D, gl->clock_font_tex);
-      glBindBuffer(GL_ARRAY_BUFFER, gl->clock_vbo[gl->vbo_ring_idx]);
-      glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(g_clock_vcount * (int)sizeof(struct glyph_vtx)), g_clock_batch);
+      upload_vbo_unsync(gl->clock_vbo[gl->vbo_ring_idx], g_clock_batch,
+                        (GLsizeiptr)(g_clock_vcount * (int)sizeof(struct glyph_vtx)));
       glEnableVertexAttribArray(0);
       glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(struct glyph_vtx), (void *)0);
       glEnableVertexAttribArray(1);

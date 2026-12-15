@@ -88,6 +88,7 @@ lock_try_digit(struct silex_compositor *comp, char digit)
          comp->is_locked = false;
          comp->lock_alpha = 1.0f;
          comp->lock_vel = -2.2f;
+         silex_shell_note_activity(comp);
          silex_shell_relayout(comp);
          silex_drm_schedule_repaint(comp);
       } else {

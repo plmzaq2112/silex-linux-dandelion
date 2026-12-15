@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -500,20 +501,40 @@ silex_drm_set_power(struct silex_compositor *comp, bool on)
       return true;
 
    if (!on) {
-      /* True hardware panel power-off via DRM Atomic KMS CRTC ACTIVE=0 (100% pitch black!) */
-      silex_lock_engage(comp);
+      /* Stop any new repaints FIRST so silex_lock_engage() cannot queue a page flip
+       * right before our synchronous CRTC ACTIVE=0 modeset (which caused -EBUSY!) */
+      drm->powered_on = false;
+      comp->anim.active = false;
+      comp->output_dirty = false;
       comp->idle_dimmed = false;
       comp->vol_hud_until_ms = 0;
       comp->dragging_vol_hud = false;
       comp->power_menu_active = false;
       comp->l3_mode = SILEX_L3_NONE;
       comp->overview_active = false;
-      comp->anim.active = false;
+      if (comp->idle_timer)
+         wl_event_source_timer_update(comp->idle_timer, 0);
+
+      silex_lock_engage(comp);
       silex_shell_set_backlight_raw(comp, 0);
       silex_shell_set_bl_power(comp, 4);
 
-      drmModeAtomicReq *req = drmModeAtomicAlloc();
-      if (req) {
+      /* Drain any in-flight non-blocking page flip so CRTC ACTIVE=0 never hits -EBUSY */
+      for (int tries = 0; drm->page_flip_pending && tries < 4; tries++) {
+         struct pollfd pfd = { .fd = drm->fd, .events = POLLIN };
+         if (poll(&pfd, 1, 40) > 0 && (pfd.revents & POLLIN)) {
+            drmEventContext ev = {
+               .version = DRM_EVENT_CONTEXT_VERSION,
+               .page_flip_handler = page_flip_handler,
+            };
+            drmHandleEvent(drm->fd, &ev);
+         }
+      }
+
+      int ret = -1;
+      for (int attempt = 0; attempt < 3; attempt++) {
+         drmModeAtomicReq *req = drmModeAtomicAlloc();
+         if (!req) break;
          drmModeAtomicAddProperty(req, drm->conn_id, drm->props.conn_crtc_id, 0);
          drmModeAtomicAddProperty(req, drm->crtc_id, drm->props.crtc_active, 0);
          drmModeAtomicAddProperty(req, drm->crtc_id, drm->props.crtc_mode_id, 0);
@@ -523,18 +544,16 @@ silex_drm_set_power(struct silex_compositor *comp, bool on)
             drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_fb_id, 0);
             drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_crtc_id, 0);
          }
-         int ret = drmModeAtomicCommit(drm->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+         ret = drmModeAtomicCommit(drm->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
          drmModeAtomicFree(req);
-         if (ret != 0)
-            fprintf(stderr, "[silex-drm] power OFF commit failed: %s\n", strerror(errno));
+         if (ret == 0) break;
+         usleep(20000);
       }
+      if (ret != 0)
+         fprintf(stderr, "[silex-drm] power OFF commit failed: %s\n", strerror(errno));
       drm->ovl_active = false;
-      drm->powered_on = false;
       drm->page_flip_pending = false;
-      comp->output_dirty = false;
-      if (comp->idle_timer)
-         wl_event_source_timer_update(comp->idle_timer, 0);
-      fprintf(stderr, "[silex-drm] Display powered OFF (CRTC ACTIVE=0)\n");
+      fprintf(stderr, "[silex-drm] Display powered OFF (CRTC ACTIVE=0, ret=%d)\n", ret);
       return true;
    }
 

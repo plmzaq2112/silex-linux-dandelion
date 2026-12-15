@@ -417,7 +417,9 @@ silex_shell_toggle_bt(struct silex_compositor *comp)
    silex_drm_schedule_repaint(comp);
 }
 
-/* Android-style 60s auto-sleep: dim at 50s, sleep + lock + DT2W at 60s */
+/* Android PowerManagerService-exact auto-sleep:
+ * - Unlocked: 50s -> dim -> +10s (60s total) -> CRTC ACTIVE=0 sleep + lock
+ * - Locked:   10s -> dim -> +5s  (15s total) -> CRTC ACTIVE=0 sleep */
 static int
 idle_timer_cb(void *data)
 {
@@ -429,9 +431,10 @@ idle_timer_cb(void *data)
       int dim_pct = comp->telemetry.brightness_pct / 4;
       if (dim_pct < 5) dim_pct = 5;
       silex_shell_set_backlight_raw(comp, pct_to_hw_backlight(&comp->telemetry, dim_pct));
-      wl_event_source_timer_update(comp->idle_timer, 10000); /* 10s dim before sleep */
+      int dim_dur = comp->is_locked ? 5000 : 10000;
+      wl_event_source_timer_update(comp->idle_timer, dim_dur);
    } else {
-      fprintf(stderr, "[silex-ui] 60s inactivity -> auto-sleep\n");
+      fprintf(stderr, "[silex-ui] inactivity timeout -> auto-sleep\n");
       silex_drm_set_power(comp, false);
    }
    return 0;
@@ -445,8 +448,10 @@ silex_shell_note_activity(struct silex_compositor *comp)
       comp->idle_dimmed = false;
       silex_shell_set_backlight_raw(comp, pct_to_hw_backlight(&comp->telemetry, comp->telemetry.brightness_pct));
    }
-   if (comp->idle_timer && comp->drm.powered_on)
-      wl_event_source_timer_update(comp->idle_timer, 50000); /* 50s -> dim -> 60s sleep */
+   if (comp->idle_timer && comp->drm.powered_on) {
+      int timeout_ms = comp->is_locked ? 10000 : 50000; /* 10s+5s=15s locked, 50s+10s=60s unlocked */
+      wl_event_source_timer_update(comp->idle_timer, timeout_ms);
+   }
 }
 
 void
@@ -592,6 +597,7 @@ launch_dock_app(struct silex_compositor *comp, const struct silex_dock_app *app)
       setenv("GTK_USE_PORTAL", "0", 1);
       setenv("ADW_DISABLE_PORTAL", "1", 1);
       setenv("LIBADWAITA_MOBILE", "1", 1);
+      setenv("XDG_CURRENT_DESKTOP", "GNOME", 1);
       setenv("QT_QUICK_CONTROLS_MOBILE", "1", 1);
       setenv("GDK_SCALE", "1", 1);
       setenv("GDK_DPI_SCALE", "1.35", 1);

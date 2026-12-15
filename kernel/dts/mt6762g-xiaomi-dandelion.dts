@@ -604,4 +604,27 @@ phy-supply = <&mt6357_vusb33_fixed_reg>;
 		interrupts = <GIC_SPI 268 IRQ_TYPE_LEVEL_LOW>;
 		memory-region = <&wifi_reserve_memory>;
 	};
+
+	haptic {
+		compatible = "regulator-haptic";
+		haptic-supply = <&mt6357_vibr_reg>;
+		max-microvolt = <2800000>;
+		min-microvolt = <2800000>;
+	};
+
+	gpio-leds {
+		compatible = "gpio-leds";
+
+		torch {
+			label = "flashlight:torch";
+			gpios = <&pio 150 0>;
+			default-state = "off";
+		};
+
+		flash {
+			label = "flashlight:flash";
+			gpios = <&pio 151 0>;
+			default-state = "off";
+		};
+	};
 };

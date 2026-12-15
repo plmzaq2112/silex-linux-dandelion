@@ -451,7 +451,7 @@ surface_commit(struct wl_client *client, struct wl_resource *res)
    }
 
    if (need_repaint)
-      silex_drm_schedule_repaint(comp);
+      silex_drm_schedule_client_repaint(comp);
 }
 
 static void
@@ -941,6 +941,9 @@ silex_shell_set_focus(struct silex_compositor *comp, struct silex_surface *surf)
          if (comp->active_l1 && comp->active_l1 != surf)
             comp->prev_l1 = comp->active_l1;
          comp->active_l1 = surf;
+         /* Auto-hide virtual keyboard when opening/switching to another app */
+         if (comp->kbd_visible)
+            silex_shell_set_kbd_visible(comp, false);
       } else if (surf->layer == SILEX_LAYER_L0_TERMINAL) {
          if (comp->active_l1)
             comp->prev_l1 = comp->active_l1;

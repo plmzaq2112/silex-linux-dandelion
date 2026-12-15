@@ -339,6 +339,9 @@ handle_touch_down(struct silex_compositor *comp, struct libinput_event_touch *te
       return;
    }
 
+   /* Any touch resets Android-style 60s auto-sleep timer */
+   silex_shell_note_activity(comp);
+
    struct silex_touch_slot *sl = find_slot(&comp->input, id, true);
    if (!sl)
       return;
@@ -349,6 +352,13 @@ handle_touch_down(struct silex_compositor *comp, struct libinput_event_touch *te
    /* Power Menu sits on absolute top (even above Lock Screen!) */
    if (comp->power_menu_active) {
       silex_shell_ui_touch_down(comp, x, y);
+      return;
+   }
+
+   /* Touch-draggable Floating Volume HUD (works on top of everything!) */
+   if (silex_shell_vol_hud_hit(comp, x, y)) {
+      comp->dragging_vol_hud = true;
+      silex_shell_vol_hud_drag(comp, y);
       return;
    }
 
@@ -489,6 +499,12 @@ handle_touch_motion(struct silex_compositor *comp, struct libinput_event_touch *
    if (comp->power_menu_active)
       return;
 
+   if (comp->dragging_vol_hud) {
+      silex_shell_note_activity(comp);
+      silex_shell_vol_hud_drag(comp, y);
+      return;
+   }
+
    if (comp->is_locked && !sl->target) {
       silex_lock_touch_motion(comp, x, y);
       return;
@@ -515,6 +531,8 @@ handle_touch_up(struct silex_compositor *comp, struct libinput_event_touch *tev)
 
    if (comp->power_menu_active) {
       silex_shell_ui_touch_up(comp, sl->x, sl->y);
+   } else if (comp->dragging_vol_hud) {
+      comp->dragging_vol_hud = false;
    } else if (comp->is_locked && !sl->target) {
       silex_lock_touch_up(comp, sl->x, sl->y);
    } else if (sl->gesture == SILEX_GEST_NAVBAR) {
@@ -593,13 +611,17 @@ handle_hw_key(struct silex_compositor *comp, struct libinput_event_keyboard *kev
       return;
    }
    if (code == KEY_VOLUMEUP && pressed) {
+      silex_shell_note_activity(comp);
       silex_shell_adjust_volume(comp, +5);
       return;
    }
    if (code == KEY_VOLUMEDOWN && pressed) {
+      silex_shell_note_activity(comp);
       silex_shell_adjust_volume(comp, -5);
       return;
    }
+   if (pressed && comp->drm.powered_on)
+      silex_shell_note_activity(comp);
    if (comp->is_locked) {
       silex_lock_handle_key(comp, code, pressed);
       return;

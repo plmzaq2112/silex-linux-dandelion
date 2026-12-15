@@ -104,6 +104,12 @@ int main(int argc, char **argv) {
    }
    EGLint xa[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
    st.egl_ctx = eglCreateContext(st.egl_dpy, cfg, EGL_NO_CONTEXT, xa);
+   bool native_hi = (argc > 2 && strcmp(argv[2], "native") == 0);
+   if (native_hi) {
+      st.width *= 2;
+      st.height = 1600 - 62 - 44; /* exact 720x1494 1:1 native slot for MTK disp_ovl0 HW Overlay! */
+      wl_surface_set_buffer_scale(st.surface, 2);
+   }
    st.egl_win = wl_egl_window_create(st.surface, st.width, st.height);
    st.egl_surf = eglCreateWindowSurface(st.egl_dpy, cfg, (EGLNativeWindowType)st.egl_win, NULL);
    if (st.egl_surf == EGL_NO_SURFACE || !eglMakeCurrent(st.egl_dpy, st.egl_surf, st.egl_surf, st.egl_ctx)) {

@@ -133,6 +133,12 @@ struct silex_drm_props {
    uint32_t plane_crtc_id;
    uint32_t plane_src_x, plane_src_y, plane_src_w, plane_src_h;
    uint32_t plane_crtc_x, plane_crtc_y, plane_crtc_w, plane_crtc_h;
+   uint32_t plane_in_fence_fd;
+   /* Hardware Overlay Plane (MTK disp_ovl0 plane-1, zpos=1) */
+   uint32_t ovl_fb_id;
+   uint32_t ovl_crtc_id;
+   uint32_t ovl_src_x, ovl_src_y, ovl_src_w, ovl_src_h;
+   uint32_t ovl_crtc_x, ovl_crtc_y, ovl_crtc_w, ovl_crtc_h;
 };
 
 struct silex_drm {
@@ -141,6 +147,8 @@ struct silex_drm {
    uint32_t conn_id;
    uint32_t crtc_id;
    uint32_t plane_id;
+   uint32_t ovl_plane_id;
+   bool ovl_active;
    drmModeModeInfo mode;
    uint32_t mode_blob_id;
    struct silex_drm_props props;
@@ -150,10 +158,11 @@ struct silex_drm {
    struct gbm_bo *current_bo;
    struct gbm_bo *next_bo;
 
-   /* Direct scanout tracking */
+   /* Direct scanout & HW overlay tracking */
    struct wl_resource *scanout_buf_cur;
    struct wl_resource *scanout_buf_next;
    uint64_t direct_scanout_frames;
+   uint64_t hw_overlay_frames;
    uint64_t composed_frames;
 
    bool powered_on;
@@ -181,6 +190,10 @@ struct silex_gl {
    PFNEGLCREATEIMAGEKHRPROC create_image;
    PFNEGLDESTROYIMAGEKHRPROC destroy_image;
    PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target_tex2d;
+   PFNEGLCREATESYNCKHRPROC create_sync;
+   PFNEGLDESTROYSYNCKHRPROC destroy_sync;
+   PFNEGLDUPNATIVEFENCEFDANDROIDPROC dup_native_fence_fd;
+   int last_fence_fd;
 
    GLuint prog_solid;
    GLint u_solid_rect;
@@ -194,17 +207,16 @@ struct silex_gl {
 
    GLuint prog_glyph;
    GLuint font_tex;
+   GLuint clock_font_tex;
    GLuint icon_tex;
-   GLuint text_vbo;
-   GLuint icon_vbo;
+   GLuint text_vbo[3];
+   GLuint clock_vbo[3];
+   GLuint icon_vbo[3];
 
-   /* Single-pass SDF rounded-rect + border shader */
+   /* Single-pass Batched SDF rounded-rect + border shader (PowerVR Rogue FP16) */
    GLuint prog_sdf;
-   GLint u_sdf_rect;
-   GLint u_sdf_size;
-   GLint u_sdf_color;
-   GLint u_sdf_border_col;
-   GLint u_sdf_params; /* x=radius, y=border_w, z=shadow_blur, w=pad */
+   GLuint sdf_vbo[3];
+   uint32_t vbo_ring_idx;
 
    GLuint quad_vbo;
 };
@@ -233,6 +245,12 @@ struct silex_telemetry {
    int volume_pct;
    char backlight_path[128];
    bool wifi_on;
+   bool bt_on;
+   bool torch_on;
+   bool eye_care_on;
+   bool muted;
+   bool vibrate_mode;
+   bool power_save;
    int mem_used_mb;
    int mem_total_mb;
    int cpu_cores;
@@ -373,8 +391,18 @@ struct silex_compositor {
    int dock_count;
    bool dragging_brightness;
    bool dragging_volume;
+   bool dragging_vol_hud;
    uint32_t vol_hud_until_ms;
    bool power_menu_active;
+
+   /* Android-style 60s auto-sleep (50s dim -> 60s sleep) */
+   struct wl_event_source *idle_timer;
+   uint32_t last_activity_ms;
+   bool idle_dimmed;
+
+   /* Lock/unlock smooth transition (0.0=unlocked, 1.0=locked) */
+   float lock_alpha;
+   float lock_vel;
 
    /* Material You (M3) Dynamic Theme & Predictive Back Indicator */
    int theme_idx;
@@ -385,6 +413,7 @@ struct silex_compositor {
    bool running;
    bool is_locked;
    bool output_dirty;
+   bool chrome_dirty;
    uint32_t serial;
    uint64_t idle_skips;
 };
@@ -394,6 +423,7 @@ bool silex_drm_init(struct silex_compositor *comp, const char *card_path, bool s
 void silex_drm_fini(struct silex_compositor *comp);
 bool silex_drm_set_power(struct silex_compositor *comp, bool on);
 void silex_drm_schedule_repaint(struct silex_compositor *comp);
+void silex_drm_schedule_client_repaint(struct silex_compositor *comp);
 void silex_drm_dmabuf_destroy_fb(struct silex_dmabuf *db);
 
 /* gl_renderer.c */
@@ -432,9 +462,17 @@ void silex_shell_ui_init(struct silex_compositor *comp);
 void silex_shell_ui_fini(struct silex_compositor *comp);
 void silex_shell_poll_telemetry(struct silex_compositor *comp);
 void silex_shell_set_brightness(struct silex_compositor *comp, int pct);
+void silex_shell_set_backlight_raw(struct silex_compositor *comp, int hw_val);
+void silex_shell_set_bl_power(struct silex_compositor *comp, int bl_power);
 void silex_shell_set_volume(struct silex_compositor *comp, int pct, bool show_hud);
 void silex_shell_adjust_volume(struct silex_compositor *comp, int delta);
 void silex_shell_cycle_theme(struct silex_compositor *comp);
+void silex_shell_toggle_eye_care(struct silex_compositor *comp);
+void silex_shell_toggle_torch(struct silex_compositor *comp);
+void silex_shell_toggle_bt(struct silex_compositor *comp);
+void silex_shell_note_activity(struct silex_compositor *comp);
+bool silex_shell_vol_hud_hit(struct silex_compositor *comp, double x, double y);
+void silex_shell_vol_hud_drag(struct silex_compositor *comp, double y);
 bool silex_shell_tick_anim(struct silex_compositor *comp);
 bool silex_shell_ui_touch_down(struct silex_compositor *comp, double x, double y);
 bool silex_shell_ui_touch_motion(struct silex_compositor *comp, double x, double y);

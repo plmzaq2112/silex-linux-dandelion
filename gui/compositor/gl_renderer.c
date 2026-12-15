@@ -2,10 +2,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <wayland-server-protocol.h>
 
 #include "silex.h"
 #include "font_ios_ui.h"
+#include "font_clock_hd.h"
 #include "icons_ios.h"
 
 static GLuint
@@ -96,10 +98,16 @@ silex_gl_init(struct silex_compositor *comp)
       fprintf(stderr, "[silex-gl] eglCreateWindowSurface/MakeCurrent failed\n");
       return false;
    }
+   /* Disable redundant EGL vsync wait — DRM Atomic page_flip_handler paces exact 60Hz! */
+   eglSwapInterval(gl->dpy, 0);
 
    gl->create_image = (PFNEGLCREATEIMAGEKHRPROC)eglGetProcAddress("eglCreateImageKHR");
    gl->destroy_image = (PFNEGLDESTROYIMAGEKHRPROC)eglGetProcAddress("eglDestroyImageKHR");
    gl->image_target_tex2d = (PFNGLEGLIMAGETARGETTEXTURE2DOESPROC)eglGetProcAddress("glEGLImageTargetTexture2DOES");
+   gl->create_sync = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
+   gl->destroy_sync = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
+   gl->dup_native_fence_fd = (PFNEGLDUPNATIVEFENCEFDANDROIDPROC)eglGetProcAddress("eglDupNativeFenceFDANDROID");
+   gl->last_fence_fd = -1;
 
    const char *vs_solid =
       "#version 300 es\n"
@@ -139,7 +147,7 @@ silex_gl_init(struct silex_compositor *comp)
       "out vec4 o_col;\n"
       "void main() {\n"
       "  vec4 c = texture(u_samp, v_uv);\n"
-      "  o_col = vec4(c.rgb * u_dim_blur.x, c.a * u_alpha);\n"
+      "  o_col = vec4(c.rgb * u_dim_blur.x * u_alpha, c.a * u_alpha);\n"
       "}\n";
    gl->prog_tex = compile_program(vs_tex, fs_tex);
    gl->u_tex_rect = glGetUniformLocation(gl->prog_tex, "u_rect");
@@ -171,14 +179,31 @@ silex_gl_init(struct silex_compositor *comp)
       "  o_col = vec4(v_col.rgb, v_col.a * a);\n"
       "}\n";
    gl->prog_glyph = compile_program(vs_glyph, fs_glyph);
-   glGenBuffers(1, &gl->text_vbo);
-   glGenBuffers(1, &gl->icon_vbo);
+   glGenBuffers(3, gl->text_vbo);
+   glGenBuffers(3, gl->clock_vbo);
+   glGenBuffers(3, gl->icon_vbo);
+   for (int i = 0; i < 3; i++) {
+      glBindBuffer(GL_ARRAY_BUFFER, gl->text_vbo[i]);
+      glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(16384 * 32), NULL, GL_STREAM_DRAW);
+      glBindBuffer(GL_ARRAY_BUFFER, gl->clock_vbo[i]);
+      glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(128 * 32), NULL, GL_STREAM_DRAW);
+      glBindBuffer(GL_ARRAY_BUFFER, gl->icon_vbo[i]);
+      glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(2048 * 32), NULL, GL_STREAM_DRAW);
+   }
 
    glGenTextures(1, &gl->font_tex);
    glBindTexture(GL_TEXTURE_2D, gl->font_tex);
    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
    glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, SILEX_UI_FONT_ATLAS_W, SILEX_UI_FONT_ATLAS_H,
                 0, GL_RED, GL_UNSIGNED_BYTE, silex_ui_font_atlas);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+   glGenTextures(1, &gl->clock_font_tex);
+   glBindTexture(GL_TEXTURE_2D, gl->clock_font_tex);
+   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+   glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, SILEX_CLOCK_FONT_ATLAS_W, SILEX_CLOCK_FONT_ATLAS_H,
+                0, GL_RED, GL_UNSIGNED_BYTE, silex_clock_font_atlas);
    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 
@@ -190,54 +215,53 @@ silex_gl_init(struct silex_compositor *comp)
    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 
-   /* Single-pass SDF rounded-rect + glass border + analytical soft shadow shader */
+   /* Single-pass Batched SDF rounded-rect + border shader (PowerVR GE8320 Rogue FP16, zero discard!) */
    const char *vs_sdf =
       "#version 300 es\n"
       "layout(location=0) in vec2 a_pos;\n"
-      "uniform vec4 u_rect;\n"
-      "uniform vec2 u_size;\n"
+      "layout(location=1) in vec2 a_local;\n"
+      "layout(location=2) in vec4 a_geom;\n" /* half_w, half_h, rad, border_w */
+      "layout(location=3) in vec4 a_col;\n"
+      "layout(location=4) in vec4 a_bcol;\n"
       "out vec2 v_local;\n"
+      "flat out vec4 v_geom;\n"
+      "flat out vec4 v_col;\n"
+      "flat out vec4 v_bcol;\n"
       "void main() {\n"
-      "  vec2 p = u_rect.xy + a_pos * u_rect.zw;\n"
-      "  gl_Position = vec4(p, 0.0, 1.0);\n"
-      "  v_local = (a_pos - 0.5) * u_size;\n"
+      "  gl_Position = vec4(a_pos, 0.0, 1.0);\n"
+      "  v_local = a_local;\n"
+      "  v_geom  = a_geom;\n"
+      "  v_col   = a_col;\n"
+      "  v_bcol  = a_bcol;\n"
       "}\n";
    const char *fs_sdf =
       "#version 300 es\n"
-      "precision highp float;\n"
-      "uniform vec2 u_size;\n"
-      "uniform vec4 u_color;\n"
-      "uniform vec4 u_border_col;\n"
-      "uniform vec4 u_params;\n" /* x=radius, y=border_w, z=shadow_blur, w=pad */
+      "precision mediump float;\n"
       "in vec2 v_local;\n"
+      "flat in vec4 v_geom;\n"
+      "flat in vec4 v_col;\n"
+      "flat in vec4 v_bcol;\n"
       "out vec4 o_col;\n"
       "void main() {\n"
-      "  vec2 half_sz = u_size * 0.5 - vec2(u_params.w);\n"
-      "  float rad = min(u_params.x, min(half_sz.x, half_sz.y));\n"
-      "  vec2 q = abs(v_local) - half_sz + vec2(rad);\n"
-      "  float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;\n"
-      "  float fill_a = smoothstep(0.8, -0.8, d);\n"
-      "  vec4 col = u_color;\n"
-      "  if (u_params.y > 0.01) {\n"
-      "    float ba = smoothstep(-u_params.y - 0.8, -u_params.y + 0.8, d) * fill_a;\n"
-      "    col.rgb = mix(col.rgb, u_border_col.rgb, ba * u_border_col.a);\n"
-      "    col.a = max(col.a, ba * u_border_col.a);\n"
+      "  vec2 q = abs(v_local) - v_geom.xy + vec2(v_geom.z);\n"
+      "  float m = max(q.x, q.y);\n"
+      "  float d = (m > 0.0) ? (length(max(q, 0.0)) - v_geom.z) : (m - v_geom.z);\n"
+      "  float fill_a = clamp(0.5 - d, 0.0, 1.0);\n"
+      "  vec4 col = v_col;\n"
+      "  if (v_geom.w > 0.01 && d > -v_geom.w - 1.0) {\n"
+      "    float ba = clamp(d + v_geom.w + 0.5, 0.0, 1.0) * fill_a;\n"
+      "    col.rgb = mix(col.rgb, v_bcol.rgb, ba * v_bcol.a);\n"
+      "    col.a = max(col.a, ba * v_bcol.a);\n"
       "  }\n"
-      "  if (fill_a > 0.001) {\n"
-      "    o_col = vec4(col.rgb, col.a * fill_a);\n"
-      "  } else if (u_params.z > 0.5) {\n"
-      "    float t = clamp(1.0 - max(d, 0.0) / u_params.z, 0.0, 1.0);\n"
-      "    o_col = vec4(0.0, 0.0, 0.0, t * t * 0.45 * u_color.a);\n"
-      "  } else {\n"
-      "    discard;\n"
-      "  }\n"
+      "  o_col = vec4(col.rgb, col.a * fill_a);\n"
       "}\n";
    gl->prog_sdf = compile_program(vs_sdf, fs_sdf);
-   gl->u_sdf_rect = glGetUniformLocation(gl->prog_sdf, "u_rect");
-   gl->u_sdf_size = glGetUniformLocation(gl->prog_sdf, "u_size");
-   gl->u_sdf_color = glGetUniformLocation(gl->prog_sdf, "u_color");
-   gl->u_sdf_border_col = glGetUniformLocation(gl->prog_sdf, "u_border_col");
-   gl->u_sdf_params = glGetUniformLocation(gl->prog_sdf, "u_params");
+   glGenBuffers(3, gl->sdf_vbo);
+   for (int i = 0; i < 3; i++) {
+      glBindBuffer(GL_ARRAY_BUFFER, gl->sdf_vbo[i]);
+      glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(256 * 6 * 64), NULL, GL_STREAM_DRAW);
+   }
+   gl->vbo_ring_idx = 0;
 
    float quad[12] = { 0,0,  1,0,  0,1,  1,0,  1,1,  0,1 };
    glGenBuffers(1, &gl->quad_vbo);
@@ -324,14 +348,21 @@ silex_gl_upload_shm(struct silex_compositor *comp, struct silex_surface *surf)
    uint32_t h = (uint32_t)wl_shm_buffer_get_height(shm);
    void *data = wl_shm_buffer_get_data(shm);
    wl_shm_buffer_begin_access(shm);
-   if (!surf->shm_tex)
+   if (!surf->shm_tex) {
       glGenTextures(1, &surf->shm_tex);
-   glBindTexture(GL_TEXTURE_2D, surf->shm_tex);
-   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w, (GLsizei)h, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, data);
+      glBindTexture(GL_TEXTURE_2D, surf->shm_tex);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w, (GLsizei)h, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, data);
+   } else {
+      glBindTexture(GL_TEXTURE_2D, surf->shm_tex);
+      if (surf->shm_tex_w == w && surf->shm_tex_h == h)
+         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w, (GLsizei)h, GL_BGRA_EXT, GL_UNSIGNED_BYTE, data);
+      else
+         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)w, (GLsizei)h, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, data);
+   }
    wl_shm_buffer_end_access(shm);
    surf->shm_tex_w = w;
    surf->shm_tex_h = h;
@@ -357,20 +388,60 @@ struct glyph_vtx {
    float x, y, u, v, r, g, b, a;
 };
 
+struct sdf_vtx {
+   float x, y;
+   float lx, ly;
+   float hw, hh, rad, bw;
+   float r, g, b, a;
+   float br, bg, bb, ba;
+};
+
+#define MAX_SDF_BATCH_VERTS (256 * 6)
+static struct sdf_vtx g_sdf_batch[MAX_SDF_BATCH_VERTS];
+static int g_sdf_vcount = 0;
+
 static void
 bind_quad_vbo(struct silex_gl *gl)
 {
    glBindBuffer(GL_ARRAY_BUFFER, gl->quad_vbo);
    glDisableVertexAttribArray(1);
    glDisableVertexAttribArray(2);
+   glDisableVertexAttribArray(3);
+   glDisableVertexAttribArray(4);
    glEnableVertexAttribArray(0);
    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
+}
+
+static void
+flush_sdf_batch(struct silex_compositor *comp)
+{
+   if (g_sdf_vcount <= 0) return;
+   struct silex_gl *gl = &comp->gl;
+   glEnable(GL_BLEND);
+   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+   glUseProgram(gl->prog_sdf);
+   glBindBuffer(GL_ARRAY_BUFFER, gl->sdf_vbo[gl->vbo_ring_idx]);
+   glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(g_sdf_vcount * (int)sizeof(struct sdf_vtx)), g_sdf_batch);
+   glEnableVertexAttribArray(0);
+   glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(struct sdf_vtx), (void *)0);
+   glEnableVertexAttribArray(1);
+   glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(struct sdf_vtx), (void *)8);
+   glEnableVertexAttribArray(2);
+   glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(struct sdf_vtx), (void *)16);
+   glEnableVertexAttribArray(3);
+   glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, sizeof(struct sdf_vtx), (void *)32);
+   glEnableVertexAttribArray(4);
+   glVertexAttribPointer(4, 4, GL_FLOAT, GL_FALSE, sizeof(struct sdf_vtx), (void *)48);
+   glDrawArrays(GL_TRIANGLES, 0, g_sdf_vcount);
+   g_sdf_vcount = 0;
+   bind_quad_vbo(gl);
 }
 
 static void
 draw_solid_rect(struct silex_compositor *comp, int32_t x, int32_t y, uint32_t w, uint32_t h,
                 float r, float g, float b, float a)
 {
+   flush_sdf_batch(comp);
    struct silex_gl *gl = &comp->gl;
    float ndc[4];
    px_to_ndc_rect(&comp->transform, x, y, w, h, ndc);
@@ -391,6 +462,7 @@ static void
 draw_tex_rect_fx(struct silex_compositor *comp, GLuint tex, int32_t x, int32_t y,
                  uint32_t w, uint32_t h, float alpha, bool opaque, float dim, float blur_uv)
 {
+   flush_sdf_batch(comp);
    struct silex_gl *gl = &comp->gl;
    float ndc[4];
    px_to_ndc_rect(&comp->transform, x, y, w, h, ndc);
@@ -404,6 +476,10 @@ draw_tex_rect_fx(struct silex_compositor *comp, GLuint tex, int32_t x, int32_t y
    glUseProgram(gl->prog_tex);
    glActiveTexture(GL_TEXTURE0);
    glBindTexture(GL_TEXTURE_2D, tex);
+   /* Use 1-tap GL_NEAREST for 1:1 pixel-aligned full-width surfaces (2x faster TPU on GE8320) */
+   GLint flt = (w == comp->transform.phys_w) ? GL_NEAREST : GL_LINEAR;
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, flt);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, flt);
    glUniform1i(gl->u_tex_samp, 0);
    glUniform4fv(gl->u_tex_rect, 1, ndc);
    glUniform1f(gl->u_tex_alpha, alpha);
@@ -437,10 +513,13 @@ static struct glyph_vtx g_text_batch[MAX_UI_BATCH_VERTS];
 static int g_text_vcount = 0;
 static struct glyph_vtx g_icon_batch[2048];
 static int g_icon_vcount = 0;
+static struct glyph_vtx g_clock_batch[128];
+static int g_clock_vcount = 0;
 
 static void
 flush_ui_batches(struct silex_compositor *comp)
 {
+   flush_sdf_batch(comp);
    struct silex_gl *gl = &comp->gl;
    glEnable(GL_BLEND);
    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -449,9 +528,8 @@ flush_ui_batches(struct silex_compositor *comp)
 
    if (g_icon_vcount > 0) {
       glBindTexture(GL_TEXTURE_2D, gl->icon_tex);
-      glBindBuffer(GL_ARRAY_BUFFER, gl->icon_vbo);
-      glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(g_icon_vcount * (int)sizeof(struct glyph_vtx)),
-                   g_icon_batch, GL_STREAM_DRAW);
+      glBindBuffer(GL_ARRAY_BUFFER, gl->icon_vbo[gl->vbo_ring_idx]);
+      glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(g_icon_vcount * (int)sizeof(struct glyph_vtx)), g_icon_batch);
       glEnableVertexAttribArray(0);
       glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(struct glyph_vtx), (void *)0);
       glEnableVertexAttribArray(1);
@@ -464,9 +542,8 @@ flush_ui_batches(struct silex_compositor *comp)
 
    if (g_text_vcount > 0) {
       glBindTexture(GL_TEXTURE_2D, gl->font_tex);
-      glBindBuffer(GL_ARRAY_BUFFER, gl->text_vbo);
-      glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(g_text_vcount * (int)sizeof(struct glyph_vtx)),
-                   g_text_batch, GL_STREAM_DRAW);
+      glBindBuffer(GL_ARRAY_BUFFER, gl->text_vbo[gl->vbo_ring_idx]);
+      glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(g_text_vcount * (int)sizeof(struct glyph_vtx)), g_text_batch);
       glEnableVertexAttribArray(0);
       glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(struct glyph_vtx), (void *)0);
       glEnableVertexAttribArray(1);
@@ -475,6 +552,20 @@ flush_ui_batches(struct silex_compositor *comp)
       glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(struct glyph_vtx), (void *)16);
       glDrawArrays(GL_TRIANGLES, 0, g_text_vcount);
       g_text_vcount = 0;
+   }
+
+   if (g_clock_vcount > 0) {
+      glBindTexture(GL_TEXTURE_2D, gl->clock_font_tex);
+      glBindBuffer(GL_ARRAY_BUFFER, gl->clock_vbo[gl->vbo_ring_idx]);
+      glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(g_clock_vcount * (int)sizeof(struct glyph_vtx)), g_clock_batch);
+      glEnableVertexAttribArray(0);
+      glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof(struct glyph_vtx), (void *)0);
+      glEnableVertexAttribArray(1);
+      glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof(struct glyph_vtx), (void *)8);
+      glEnableVertexAttribArray(2);
+      glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof(struct glyph_vtx), (void *)16);
+      glDrawArrays(GL_TRIANGLES, 0, g_clock_vcount);
+      g_clock_vcount = 0;
    }
    bind_quad_vbo(gl);
 }
@@ -527,21 +618,29 @@ draw_round_rect(struct silex_compositor *comp, float x, float y, float w, float 
                 float border_w, float br, float bg, float bb, float ba,
                 float shadow_blur)
 {
-   struct silex_gl *gl = &comp->gl;
-   float pad = (shadow_blur > 0.5f) ? shadow_blur : 0.0f;
-   float qx = x - pad, qy = y - pad, qw = w + pad * 2.0f, qh = h + pad * 2.0f;
-   float ndc[4];
-   px_to_ndc_rect(&comp->transform, (int32_t)qx, (int32_t)qy, (uint32_t)qw, (uint32_t)qh, ndc);
-   glEnable(GL_BLEND);
-   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-   bind_quad_vbo(gl);
-   glUseProgram(gl->prog_sdf);
-   glUniform4fv(gl->u_sdf_rect, 1, ndc);
-   glUniform2f(gl->u_sdf_size, qw, qh);
-   glUniform4f(gl->u_sdf_color, r, g, b, a);
-   glUniform4f(gl->u_sdf_border_col, br, bg, bb, ba);
-   glUniform4f(gl->u_sdf_params, radius, border_w, shadow_blur, pad);
-   glDrawArrays(GL_TRIANGLES, 0, 6);
+   (void)shadow_blur;
+   if (w <= 0.0f || h <= 0.0f) return;
+   if (g_sdf_vcount + 6 > MAX_SDF_BATCH_VERTS)
+      flush_sdf_batch(comp);
+   float W = (float)comp->transform.phys_w;
+   float H = (float)comp->transform.phys_h;
+   float nx0 = (x / W) * 2.0f - 1.0f;
+   float nx1 = ((x + w) / W) * 2.0f - 1.0f;
+   float ny0 = 1.0f - (y / H) * 2.0f;
+   float ny1 = 1.0f - ((y + h) / H) * 2.0f;
+   float hw = w * 0.5f;
+   float hh = h * 0.5f;
+   float rad = radius;
+   if (rad > hw) rad = hw;
+   if (rad > hh) rad = hh;
+   struct sdf_vtx *q = &g_sdf_batch[g_sdf_vcount];
+   q[0] = (struct sdf_vtx){ nx0, ny0, -hw, -hh, hw, hh, rad, border_w, r, g, b, a, br, bg, bb, ba };
+   q[1] = (struct sdf_vtx){ nx1, ny0,  hw, -hh, hw, hh, rad, border_w, r, g, b, a, br, bg, bb, ba };
+   q[2] = (struct sdf_vtx){ nx0, ny1, -hw,  hh, hw, hh, rad, border_w, r, g, b, a, br, bg, bb, ba };
+   q[3] = (struct sdf_vtx){ nx1, ny0,  hw, -hh, hw, hh, rad, border_w, r, g, b, a, br, bg, bb, ba };
+   q[4] = (struct sdf_vtx){ nx1, ny1,  hw,  hh, hw, hh, rad, border_w, r, g, b, a, br, bg, bb, ba };
+   q[5] = (struct sdf_vtx){ nx0, ny1, -hw,  hh, hw, hh, rad, border_w, r, g, b, a, br, bg, bb, ba };
+   g_sdf_vcount += 6;
 }
 
 static void
@@ -578,12 +677,9 @@ draw_overview(struct silex_compositor *comp, float alpha)
 {
    const struct m3_palette *p = m3_theme_get(comp->theme_idx);
    uint32_t W = comp->transform.phys_w;
-   uint32_t H = comp->transform.phys_h;
    uint32_t top = comp->safe_area.top_px;
-   uint32_t bot = comp->safe_area.bottom_px;
 
-   draw_solid_rect(comp, 0, (int32_t)top, W, H - top - bot,
-                   p->surface.r, p->surface.g, p->surface.b, 0.90f * alpha);
+   /* Zero-overdraw: glClear already filled p->surface and foreground already fades out via (1-ov_alpha)! */
    draw_text(comp, 34.0f, (float)top + 22.0f, 42.0f, "Recents",
              p->on_surface.r, p->on_surface.g, p->on_surface.b, alpha);
 
@@ -600,16 +696,21 @@ draw_overview(struct silex_compositor *comp, float alpha)
    int32_t pad = 28;
    int32_t cw = ((int32_t)W - pad * 3) / 2;
    int32_t ch = 420;
+   float sc = 0.90f + 0.10f * alpha;
    int32_t gy = (int32_t)top + 96 + (int32_t)((1.0f - alpha) * 44.0f);
 
    for (int i = 0; i < n; i++) {
       int col = i % 2, row = i / 2;
-      int32_t cx = pad + col * (cw + pad);
-      int32_t cy = gy + row * (ch + pad);
+      int32_t base_cx = pad + col * (cw + pad);
+      int32_t base_cy = gy + row * (ch + pad);
+      int32_t scw = (int32_t)((float)cw * sc);
+      int32_t sch = (int32_t)((float)ch * sc);
+      int32_t cx = base_cx + (cw - scw) / 2;
+      int32_t cy = base_cy + (ch - sch) / 2;
       bool focused = (cards[i] == comp->focused_surface);
 
-      /* M3 Surface Container High card + Primary outline on focused */
-      draw_round_rect(comp, (float)cx, (float)cy, (float)cw, (float)ch, 28.0f,
+      /* M3 Surface Container High card + Primary outline on focused (all cards fade & scale in sync!) */
+      draw_round_rect(comp, (float)cx, (float)cy, (float)scw, (float)sch, 28.0f,
                       p->surface_container_high.r, p->surface_container_high.g, p->surface_container_high.b, 0.98f * alpha,
                       focused ? 3.0f : 1.5f,
                       focused ? p->primary.r : p->outline_variant.r,
@@ -619,7 +720,7 @@ draw_overview(struct silex_compositor *comp, float alpha)
 
       const char *lbl = cards[i]->title[0] ? cards[i]->title :
                         (cards[i]->app_id[0] ? cards[i]->app_id : "App");
-      float max_tw = (cards[i]->layer == SILEX_LAYER_L1_APP) ? (float)(cw - 82) : (float)(cw - 36);
+      float max_tw = (cards[i]->layer == SILEX_LAYER_L1_APP) ? (float)(scw - 82) : (float)(scw - 36);
       char fit_lbl[64];
       snprintf(fit_lbl, sizeof(fit_lbl), "%s", lbl);
       if (measure_text(26.0f, fit_lbl) > max_tw) {
@@ -638,19 +739,19 @@ draw_overview(struct silex_compositor *comp, float alpha)
                 p->on_surface.r, p->on_surface.g, p->on_surface.b, alpha);
 
       if (cards[i]->layer == SILEX_LAYER_L1_APP) {
-         draw_round_rect(comp, (float)(cx + cw - 54), (float)(cy + 8), 44.0f, 44.0f, 22.0f,
+         draw_round_rect(comp, (float)(cx + scw - 54), (float)(cy + 8), 44.0f, 44.0f, 22.0f,
                          p->error_container.r, p->error_container.g, p->error_container.b, 0.98f * alpha,
                          0.0f, 0,0,0,0, 0.0f);
-         draw_icon(comp, ICON_CLOSE, (float)(cx + cw - 32), (float)(cy + 30), 22.0f,
+         draw_icon(comp, ICON_CLOSE, (float)(cx + scw - 32), (float)(cy + 30), 22.0f,
                    p->on_error_container.r, p->on_error_container.g, p->on_error_container.b, alpha);
       }
 
-      /* Live surface thumbnail inset */
+      /* Live surface thumbnail inset (fades in sync with card!) */
       GLuint tex = cards[i]->dmabuf ? cards[i]->dmabuf->gl_tex : cards[i]->shm_tex;
       if (tex)
-         draw_tex_rect(comp, tex, cx + 8, cy + 58, (uint32_t)(cw - 16), (uint32_t)(ch - 70), alpha, true);
+         draw_tex_rect(comp, tex, cx + 8, cy + 58, (uint32_t)(scw - 16), (uint32_t)(sch - 70), alpha, false);
       else
-         draw_round_rect(comp, (float)(cx + 8), (float)(cy + 58), (float)(cw - 16), (float)(ch - 70),
+         draw_round_rect(comp, (float)(cx + 8), (float)(cy + 58), (float)(scw - 16), (float)(sch - 70),
                          16.0f, p->surface_container_low.r, p->surface_container_low.g, p->surface_container_low.b,
                          alpha, 0.0f, 0,0,0,0, 0.0f);
    }
@@ -687,132 +788,192 @@ draw_l3_overlay(struct silex_compositor *comp, float alpha)
 
    /* Background dimming is done in-shader on L0/L1/L2 (zero extra overdraw, zero blur!) */
    if (mode == SILEX_L3_CONTROL) {
-      int32_t px = 24, pw = (int32_t)W - 48;
-      int32_t py = (int32_t)top + 20 - (int32_t)((1.0f - alpha) * 90.0f);
+      /* OriginOS-inspired Control Center Layout:
+       * Header + Top 2x2 Cards + Mid-Left 2 Pills + Mid-Right 2 Vertical Sliders + Bottom 4x2 Squircle Grid */
+      float px = 28.0f, pw = (float)W - 56.0f;
+      float py = (float)top + 16.0f - (1.0f - alpha) * 90.0f;
+      float gap = 18.0f;
+      float half_w = (pw - gap) * 0.5f; /* 323px */
+      float rx = px + half_w + gap;
 
-      /* Main M3 Surface Container Quick Settings Sheet */
-      draw_round_rect(comp, (float)px, (float)py, (float)pw, 720.0f, 36.0f,
-                      p->surface_container.r, p->surface_container.g, p->surface_container.b, 0.99f * alpha,
-                      1.5f, p->outline_variant.r, p->outline_variant.g, p->outline_variant.b, 0.75f * alpha, 0.0f);
-      /* Centered M3 Drag Handle */
-      draw_round_rect(comp, (float)W * 0.5f - 36.0f, (float)(py + 12), 72.0f, 7.0f, 3.5f,
-                      p->outline.r, p->outline.g, p->outline.b, 0.55f * alpha, 0, 0,0,0,0, 0);
+      /* Zero-overdraw: foreground L0/L1 is ALREADY dimmed in-shader via bg_dim (saves 1.15M blended pixels/frame!) */
 
-      draw_text(comp, (float)(px + 28), (float)(py + 28), 36.0f, "Quick Settings",
-                p->on_surface.r, p->on_surface.g, p->on_surface.b, alpha);
-
-      /* Top Telemetry Pill */
+      /* Header bar: Telemetry on left, Theme + Power circle buttons on right */
+      draw_icon(comp, ICON_GRID, px + 18.0f, py + 30.0f, 24.0f,
+                p->on_surface_variant.r, p->on_surface_variant.g, p->on_surface_variant.b, alpha);
       char stats[72];
-      snprintf(stats, sizeof(stats), "BAT %d%%%s  |  CPU %d%%  |  RAM %d/%dM",
+      snprintf(stats, sizeof(stats), "BAT %d%%%s  CPU %d%%  RAM %dM",
                comp->telemetry.battery_pct >= 0 ? comp->telemetry.battery_pct : 100,
                comp->telemetry.charging ? "+" : "",
-               comp->telemetry.cpu_avg,
-               comp->telemetry.mem_used_mb, comp->telemetry.mem_total_mb);
-      draw_round_rect(comp, (float)(px + 24), (float)(py + 72), (float)(pw - 48), 38.0f, 19.0f,
-                      p->surface_container_high.r, p->surface_container_high.g, p->surface_container_high.b, 0.98f * alpha,
-                      0.0f, 0,0,0,0, 0.0f);
-      draw_text(comp, (float)(px + 42), (float)(py + 79), 22.0f, stats,
+               comp->telemetry.cpu_avg, comp->telemetry.mem_used_mb);
+      draw_text(comp, px + 42.0f, py + 17.0f, 24.0f, stats,
+                p->on_surface.r, p->on_surface.g, p->on_surface.b, 0.92f * alpha);
+
+      /* Header right action circles: Palette (Theme) & Power */
+      draw_round_rect(comp, (float)W - 154.0f, py + 4.0f, 54.0f, 54.0f, 27.0f,
+                      p->surface_container_high.r, p->surface_container_high.g, p->surface_container_high.b,
+                      0.92f * alpha, 1.0f, p->outline_variant.r, p->outline_variant.g, p->outline_variant.b, 0.50f * alpha, 0.0f);
+      draw_icon(comp, ICON_PALETTE, (float)W - 127.0f, py + 31.0f, 28.0f,
+                p->primary.r, p->primary.g, p->primary.b, alpha);
+      draw_round_rect(comp, (float)W - 84.0f, py + 4.0f, 54.0f, 54.0f, 27.0f,
+                      p->surface_container_high.r, p->surface_container_high.g, p->surface_container_high.b,
+                      0.92f * alpha, 1.0f, p->outline_variant.r, p->outline_variant.g, p->outline_variant.b, 0.50f * alpha, 0.0f);
+      draw_icon(comp, ICON_POWER, (float)W - 57.0f, py + 31.0f, 28.0f,
+                p->error.r, p->error.g, p->error.b, alpha);
+
+      /* Row 1: Two big 2x2 rounded cards (y = py+72, h = 224, r = 38) */
+      float r1y = py + 72.0f, r1h = 224.0f;
+
+      /* Top-Left Card: WLAN + BT + Sleep */
+      draw_round_rect(comp, px, r1y, half_w, r1h, 38.0f,
+                      p->surface_container.r, p->surface_container.g, p->surface_container.b, 0.94f * alpha,
+                      1.2f, p->outline_variant.r, p->outline_variant.g, p->outline_variant.b, 0.55f * alpha, 0.0f);
+      /* WLAN top circle + label */
+      struct m3_rgb wbg = comp->telemetry.wifi_on ? p->primary : p->surface_container_highest;
+      struct m3_rgb wfg = comp->telemetry.wifi_on ? p->on_primary : p->on_surface_variant;
+      draw_round_rect(comp, px + 24.0f, r1y + 20.0f, 76.0f, 76.0f, 38.0f,
+                      wbg.r, wbg.g, wbg.b, 0.98f * alpha, 0, 0,0,0,0, 0);
+      draw_icon(comp, comp->telemetry.wifi_on ? ICON_WIFI : ICON_WIFI_OFF,
+                px + 62.0f, r1y + 58.0f, 38.0f, wfg.r, wfg.g, wfg.b, alpha);
+      draw_text(comp, px + 116.0f, r1y + 30.0f, 30.0f, "WLAN",
+                p->on_surface.r, p->on_surface.g, p->on_surface.b, alpha);
+      draw_text(comp, px + 116.0f, r1y + 66.0f, 22.0f, comp->telemetry.wifi_on ? "Connected" : "Off",
+                p->on_surface_variant.r, p->on_surface_variant.g, p->on_surface_variant.b, 0.90f * alpha);
+      /* Subtle divider (batched in SDF pass so zero batch split!) */
+      draw_round_rect(comp, px + 24.0f, r1y + 112.0f, half_w - 48.0f, 1.5f, 0.5f,
+                      p->outline_variant.r, p->outline_variant.g, p->outline_variant.b, 0.45f * alpha, 0,0,0,0,0, 0);
+      /* Bottom 2 circles: BT & Sleep */
+      struct m3_rgb bbg = comp->telemetry.bt_on ? p->primary_container : p->surface_container_highest;
+      struct m3_rgb bfg = comp->telemetry.bt_on ? p->on_primary_container : p->on_surface_variant;
+      draw_round_rect(comp, px + 36.0f, r1y + 128.0f, 76.0f, 76.0f, 38.0f,
+                      bbg.r, bbg.g, bbg.b, 0.98f * alpha, 0, 0,0,0,0, 0);
+      draw_icon(comp, ICON_BLUETOOTH, px + 74.0f, r1y + 166.0f, 36.0f, bfg.r, bfg.g, bfg.b, alpha);
+
+      draw_round_rect(comp, px + half_w - 112.0f, r1y + 128.0f, 76.0f, 76.0f, 38.0f,
+                      p->surface_container_highest.r, p->surface_container_highest.g, p->surface_container_highest.b,
+                      0.96f * alpha, 0, 0,0,0,0, 0);
+      draw_icon(comp, ICON_MOON, px + half_w - 74.0f, r1y + 166.0f, 34.0f,
                 p->on_surface_variant.r, p->on_surface_variant.g, p->on_surface_variant.b, alpha);
 
-      /* 1. Thick M3 Capsule Brightness Slider */
-      int32_t sx = px + 24, sw = pw - 48, sy = py + 124, sh = 74;
-      draw_round_rect(comp, (float)sx, (float)sy, (float)sw, (float)sh, 37.0f,
-                      p->surface_container_highest.r, p->surface_container_highest.g, p->surface_container_highest.b,
-                      0.98f * alpha, 0.0f, 0,0,0,0, 0.0f);
-      float fill_w = (float)((sw * comp->telemetry.brightness_pct) / 100);
-      if (fill_w < 74.0f) fill_w = 74.0f;
-      draw_round_rect(comp, (float)sx, (float)sy, fill_w, (float)sh, 37.0f,
-                      p->primary.r, p->primary.g, p->primary.b, 0.99f * alpha, 0.0f, 0,0,0,0, 0.0f);
-      draw_icon(comp, ICON_SUN, (float)(sx + 38), (float)(sy + sh / 2), 34.0f,
-                p->on_primary.r, p->on_primary.g, p->on_primary.b, alpha);
-      char bpct[16];
-      snprintf(bpct, sizeof(bpct), "%d%%", comp->telemetry.brightness_pct);
-      float bpw = measure_text(28.0f, bpct);
-      bool on_pri_b = (fill_w > (float)sw - bpw - 36.0f);
-      draw_text(comp, (float)(sx + sw) - bpw - 26.0f, (float)(sy + 22), 28.0f, bpct,
-                on_pri_b ? p->on_primary.r : p->on_surface.r,
-                on_pri_b ? p->on_primary.g : p->on_surface.g,
-                on_pri_b ? p->on_primary.b : p->on_surface.b, alpha);
+      /* Top-Right Card: Silex System / Quick Controls Card */
+      draw_round_rect(comp, rx, r1y, half_w, r1h, 38.0f,
+                      p->surface_container.r, p->surface_container.g, p->surface_container.b, 0.94f * alpha,
+                      1.2f, p->outline_variant.r, p->outline_variant.g, p->outline_variant.b, 0.55f * alpha, 0.0f);
+      draw_round_rect(comp, rx + 24.0f, r1y + 22.0f, 68.0f, 68.0f, 20.0f,
+                      p->tertiary_container.r, p->tertiary_container.g, p->tertiary_container.b, 0.98f * alpha, 0, 0,0,0,0, 0);
+      draw_icon(comp, ICON_TERMINAL, rx + 58.0f, r1y + 56.0f, 34.0f,
+                p->on_tertiary_container.r, p->on_tertiary_container.g, p->on_tertiary_container.b, alpha);
+      draw_text(comp, rx + 106.0f, r1y + 28.0f, 28.0f, "Silex OS",
+                p->on_surface.r, p->on_surface.g, p->on_surface.b, alpha);
+      draw_text(comp, rx + 106.0f, r1y + 62.0f, 20.0f, p->name,
+                p->primary.r, p->primary.g, p->primary.b, 0.95f * alpha);
+      /* Bottom 3 quick icons: Keyboard | Lock | Theme */
+      float b3_y = r1y + 162.0f;
+      draw_icon(comp, ICON_KEYBOARD, rx + half_w * 0.20f, b3_y, 34.0f,
+                comp->kbd_visible ? p->primary.r : p->on_surface.r,
+                comp->kbd_visible ? p->primary.g : p->on_surface.g,
+                comp->kbd_visible ? p->primary.b : p->on_surface.b, alpha);
+      draw_icon(comp, ICON_LOCK, rx + half_w * 0.50f, b3_y, 34.0f,
+                p->on_surface.r, p->on_surface.g, p->on_surface.b, alpha);
+      draw_icon(comp, ICON_PALETTE, rx + half_w * 0.80f, b3_y, 34.0f,
+                p->tertiary.r, p->tertiary.g, p->tertiary.b, alpha);
 
-      /* 2. Thick M3 Capsule Volume Slider */
-      int32_t vy = py + 216;
-      draw_round_rect(comp, (float)sx, (float)vy, (float)sw, (float)sh, 37.0f,
-                      p->surface_container_highest.r, p->surface_container_highest.g, p->surface_container_highest.b,
-                      0.98f * alpha, 0.0f, 0,0,0,0, 0.0f);
-      float vfill_w = (float)((sw * comp->telemetry.volume_pct) / 100);
-      if (vfill_w > 0.0f && vfill_w < 74.0f) vfill_w = 74.0f;
-      if (vfill_w > 0.0f) {
-         draw_round_rect(comp, (float)sx, (float)vy, vfill_w, (float)sh, 37.0f,
-                         p->primary.r, p->primary.g, p->primary.b, 0.99f * alpha, 0.0f, 0,0,0,0, 0.0f);
+      /* Row 2: Middle Asymmetric Section (y = py+314, h = 248) */
+      float r2y = py + 314.0f, r2h = 248.0f;
+
+      /* Mid-Left Top Pill: Vibrate | Mute (h = 115, r = 36) */
+      draw_round_rect(comp, px, r2y, half_w, 115.0f, 36.0f,
+                      p->surface_container.r, p->surface_container.g, p->surface_container.b, 0.94f * alpha,
+                      1.2f, p->outline_variant.r, p->outline_variant.g, p->outline_variant.b, 0.55f * alpha, 0.0f);
+      struct m3_rgb vbg = comp->telemetry.vibrate_mode ? p->primary_container : p->surface_container_highest;
+      struct m3_rgb vfg = comp->telemetry.vibrate_mode ? p->on_primary_container : p->on_surface_variant;
+      draw_round_rect(comp, px + 26.0f, r2y + 19.0f, 76.0f, 76.0f, 38.0f,
+                      vbg.r, vbg.g, vbg.b, 0.98f * alpha, 0, 0,0,0,0, 0);
+      draw_icon(comp, ICON_VIBRATE, px + 64.0f, r2y + 57.0f, 36.0f, vfg.r, vfg.g, vfg.b, alpha);
+
+      draw_round_rect(comp, px + half_w * 0.5f, r2y + 30.0f, 1.5f, 54.0f, 0.5f,
+                      p->outline_variant.r, p->outline_variant.g, p->outline_variant.b, 0.45f * alpha, 0,0,0,0,0, 0);
+
+      struct m3_rgb mbg = comp->telemetry.muted ? p->error_container : p->surface_container_highest;
+      struct m3_rgb mfg = comp->telemetry.muted ? p->on_error_container : p->on_surface_variant;
+      draw_round_rect(comp, px + half_w - 102.0f, r2y + 19.0f, 76.0f, 76.0f, 38.0f,
+                      mbg.r, mbg.g, mbg.b, 0.98f * alpha, 0, 0,0,0,0, 0);
+      draw_icon(comp, comp->telemetry.muted ? ICON_VOLUME_MUTE : ICON_VOLUME,
+                px + half_w - 64.0f, r2y + 57.0f, 36.0f, mfg.r, mfg.g, mfg.b, alpha);
+
+      /* Mid-Left Bottom Pill: Eye Care / Reading Mode (y = r2y+133, h = 115, r = 36) */
+      float ecy = r2y + 133.0f;
+      struct m3_rgb ec_card = comp->telemetry.eye_care_on ? p->tertiary_container : p->surface_container;
+      struct m3_rgb ec_fg   = comp->telemetry.eye_care_on ? p->on_tertiary_container : p->on_surface;
+      draw_round_rect(comp, px, ecy, half_w, 115.0f, 36.0f,
+                      ec_card.r, ec_card.g, ec_card.b, 0.96f * alpha,
+                      1.2f, p->outline_variant.r, p->outline_variant.g, p->outline_variant.b, 0.55f * alpha, 0.0f);
+      draw_round_rect(comp, px + 24.0f, ecy + 20.0f, 74.0f, 74.0f, 37.0f,
+                      ec_fg.r, ec_fg.g, ec_fg.b, 0.14f * alpha, 0, 0,0,0,0, 0);
+      draw_icon(comp, ICON_EYE_CARE, px + 61.0f, ecy + 57.0f, 36.0f, ec_fg.r, ec_fg.g, ec_fg.b, alpha);
+      draw_text(comp, px + 114.0f, ecy + 30.0f, 28.0f, "Eye Care", ec_fg.r, ec_fg.g, ec_fg.b, alpha);
+      draw_text(comp, px + 114.0f, ecy + 66.0f, 22.0f, comp->telemetry.eye_care_on ? "Warm Filter On" : "Off",
+                ec_fg.r, ec_fg.g, ec_fg.b, 0.80f * alpha);
+
+      /* Mid-Right: TWO TALL VERTICAL CAPSULE SLIDERS (OriginOS signature!) */
+      float vsw = (half_w - gap) * 0.5f; /* 152.5px */
+      /* 1. Left Vertical Slider = VOLUME (with real Speaker Icon!) */
+      draw_round_rect(comp, rx, r2y, vsw, r2h, 38.0f,
+                      p->surface_container.r, p->surface_container.g, p->surface_container.b, 0.94f * alpha,
+                      1.2f, p->outline_variant.r, p->outline_variant.g, p->outline_variant.b, 0.55f * alpha, 0.0f);
+      float vfh = (r2h * (float)comp->telemetry.volume_pct) / 100.0f;
+      if (vfh > 0.0f) {
+         if (vfh < 76.0f) vfh = 76.0f;
+         draw_round_rect(comp, rx, r2y + r2h - vfh, vsw, vfh, 38.0f,
+                         p->primary_container.r, p->primary_container.g, p->primary_container.b, 0.99f * alpha,
+                         0, 0,0,0,0, 0);
       }
-      bool on_pri_vl = (vfill_w >= 86.0f);
-      draw_text(comp, (float)(sx + 26), (float)(vy + 22), 26.0f, "VOL",
-                on_pri_vl ? p->on_primary.r : p->on_surface.r,
-                on_pri_vl ? p->on_primary.g : p->on_surface.g,
-                on_pri_vl ? p->on_primary.b : p->on_surface.b, alpha);
-      char vpct[16];
-      snprintf(vpct, sizeof(vpct), "%d%%", comp->telemetry.volume_pct);
-      float vpw = measure_text(28.0f, vpct);
-      bool on_pri_v = (vfill_w > (float)sw - vpw - 36.0f);
-      draw_text(comp, (float)(sx + sw) - vpw - 26.0f, (float)(vy + 22), 28.0f, vpct,
-                on_pri_v ? p->on_primary.r : p->on_surface.r,
-                on_pri_v ? p->on_primary.g : p->on_surface.g,
-                on_pri_v ? p->on_primary.b : p->on_surface.b, alpha);
+      struct m3_rgb vs_ic = (vfh >= 76.0f) ? p->on_primary_container : p->on_surface_variant;
+      draw_icon(comp, comp->telemetry.volume_pct == 0 ? ICON_VOLUME_MUTE : ICON_VOLUME,
+                rx + vsw * 0.5f, r2y + r2h - 46.0f, 40.0f, vs_ic.r, vs_ic.g, vs_ic.b, alpha);
 
-      /* 3. 2x3 Material You Large Pill Tiles (Active=primary_container, Inactive=surface_container_high) */
-      int32_t tw = (pw - 64) / 2, th = 112;
-      const char *titles[6] = {
-         "Wi-Fi",
-         "Keyboard",
-         "Theme",
-         "Power",
-         "Sleep",
-         "Lock"
-      };
-      const char *subs[6] = {
-         comp->telemetry.wifi_on ? "Connected" : "Off",
-         comp->kbd_visible ? "Visible" : "Hidden",
-         p->name,
-         "Menu",
-         "Display Off",
-         "Secure L5"
-      };
-      int icons[6] = {
-         comp->telemetry.wifi_on ? ICON_WIFI : ICON_WIFI_OFF,
-         ICON_KEYBOARD,
-         ICON_SUN,
-         ICON_CLOSE,
-         ICON_MOON,
-         ICON_LOCK
-      };
-      bool active[6] = {
-         comp->telemetry.wifi_on,
+      /* 2. Right Vertical Slider = BRIGHTNESS (with Sun Icon!) */
+      float bx_sl = rx + vsw + gap;
+      draw_round_rect(comp, bx_sl, r2y, vsw, r2h, 38.0f,
+                      p->surface_container.r, p->surface_container.g, p->surface_container.b, 0.94f * alpha,
+                      1.2f, p->outline_variant.r, p->outline_variant.g, p->outline_variant.b, 0.55f * alpha, 0.0f);
+      float bfh = (r2h * (float)comp->telemetry.brightness_pct) / 100.0f;
+      if (bfh < 76.0f) bfh = 76.0f;
+      draw_round_rect(comp, bx_sl, r2y + r2h - bfh, vsw, bfh, 38.0f,
+                      p->primary_container.r, p->primary_container.g, p->primary_container.b, 0.99f * alpha,
+                      0, 0,0,0,0, 0);
+      draw_icon(comp, ICON_SUN, bx_sl + vsw * 0.5f, r2y + r2h - 46.0f, 40.0f,
+                p->on_primary_container.r, p->on_primary_container.g, p->on_primary_container.b, alpha);
+
+      /* Row 3 & 4: Bottom 4-Column Squircle Quick Tiles (OriginOS rounded-square grid!) */
+      float gy = py + 586.0f;
+      float col_step = pw / 4.0f;
+      float tile_sz = 124.0f;
+      const char *t_lbl[8] = { "Bluetooth", "Torch", "Eye Care", "Keyboard", "Theme", "Lock", "Sleep", "Power" };
+      int t_ico[8] = { ICON_BLUETOOTH, ICON_TORCH, ICON_EYE_CARE, ICON_KEYBOARD, ICON_PALETTE, ICON_LOCK, ICON_MOON, ICON_POWER };
+      bool t_on[8] = {
+         comp->telemetry.bt_on,
+         comp->telemetry.torch_on,
+         comp->telemetry.eye_care_on,
          comp->kbd_visible,
-         true,   /* Theme tile always highlighted with dynamic palette */
-         false,
-         false,
-         false
+         true, false, false, false
       };
-      for (int i = 0; i < 6; i++) {
-         int col = i % 2, row = i / 2;
-         int32_t tx = px + 24 + col * (tw + 16);
-         int32_t ty = py + 318 + row * (th + 16);
-         struct m3_rgb bg = active[i] ? (i == 2 ? p->tertiary_container : p->primary_container)
-                                      : p->surface_container_high;
-         struct m3_rgb fg = active[i] ? (i == 2 ? p->on_tertiary_container : p->on_primary_container)
-                                      : p->on_surface;
-         struct m3_rgb sub_c = active[i] ? fg : p->on_surface_variant;
-
-         draw_round_rect(comp, (float)tx, (float)ty, (float)tw, (float)th, 28.0f,
-                         bg.r, bg.g, bg.b, 0.99f * alpha,
+      for (int i = 0; i < 8; i++) {
+         int col = i % 4, row = i / 4;
+         float cx = px + ((float)col + 0.5f) * col_step;
+         float ty = gy + (float)row * 176.0f;
+         struct m3_rgb bg = t_on[i] ? (i == 2 ? p->tertiary_container : p->primary_container)
+                                    : p->surface_container;
+         struct m3_rgb fg = t_on[i] ? (i == 2 ? p->on_tertiary_container : p->on_primary_container)
+                                    : p->on_surface;
+         draw_round_rect(comp, cx - tile_sz * 0.5f, ty, tile_sz, tile_sz, 36.0f,
+                         bg.r, bg.g, bg.b, 0.97f * alpha,
                          1.0f, p->outline_variant.r, p->outline_variant.g, p->outline_variant.b,
-                         (active[i] ? 0.25f : 0.55f) * alpha, 0.0f);
-         /* M3 icon circle badge */
-         draw_round_rect(comp, (float)(tx + 18), (float)(ty + 24), 64.0f, 64.0f, 32.0f,
-                         fg.r, fg.g, fg.b, 0.14f * alpha, 0.0f, 0,0,0,0, 0.0f);
-         draw_icon(comp, icons[i], (float)(tx + 50), (float)(ty + 56), 34.0f, fg.r, fg.g, fg.b, alpha);
-         draw_text(comp, (float)(tx + 96), (float)(ty + 24), 28.0f, titles[i], fg.r, fg.g, fg.b, alpha);
-         draw_text(comp, (float)(tx + 96), (float)(ty + 60), 22.0f, subs[i], sub_c.r, sub_c.g, sub_c.b, 0.85f * alpha);
+                         (t_on[i] ? 0.20f : 0.50f) * alpha, 0.0f);
+         draw_icon(comp, t_ico[i], cx, ty + tile_sz * 0.5f, 44.0f, fg.r, fg.g, fg.b, alpha);
+         float lw = measure_text(22.0f, t_lbl[i]);
+         draw_text(comp, cx - lw * 0.5f, ty + tile_sz + 10.0f, 22.0f, t_lbl[i],
+                   p->on_surface.r, p->on_surface.g, p->on_surface.b, 0.92f * alpha);
       }
    } else if (mode == SILEX_L3_NOTIF) {
       int32_t py = (int32_t)top + 24 - (int32_t)((1.0f - alpha) * 90.0f);
@@ -987,22 +1148,22 @@ draw_shell_chrome(struct silex_compositor *comp)
    uint32_t nav_h = comp->safe_area.bottom_px;
    uint32_t nav_y = H - nav_h;
 
-   /* Top Status Bar (36dp = 72px notch-clear): M3 Surface */
+   /* Top Status Bar (31dp = 62px, matches Redmi 9A waterdrop notch height) */
    draw_solid_rect(comp, 0, 0, W, top_h, p->surface.r, p->surface.g, p->surface.b, 1.0f);
-   draw_text(comp, 32.0f, 20.0f, 32.0f,
+   draw_text(comp, 28.0f, (float)top_h * 0.5f - 15.0f, 30.0f,
              comp->telemetry.clock_str[0] ? comp->telemetry.clock_str : "00:00",
              p->on_surface.r, p->on_surface.g, p->on_surface.b, 1.0f);
 
    /* Right side: Wi-Fi icon + Battery % + M3 Battery graphic */
-   float cy_top = (float)top_h * 0.5f + 2.0f;
-   draw_ios_battery(comp, (float)W - 28.0f, cy_top, comp->telemetry.battery_pct, comp->telemetry.charging);
+   float cy_top = (float)top_h * 0.5f;
+   draw_ios_battery(comp, (float)W - 24.0f, cy_top, comp->telemetry.battery_pct, comp->telemetry.charging);
    char bpct[12];
    snprintf(bpct, sizeof(bpct), "%d%%", comp->telemetry.battery_pct >= 0 ? comp->telemetry.battery_pct : 100);
-   float bpw = measure_text(24.0f, bpct);
-   draw_text(comp, (float)W - 92.0f - bpw, 24.0f, 24.0f, bpct,
+   float bpw = measure_text(22.0f, bpct);
+   draw_text(comp, (float)W - 86.0f - bpw, cy_top - 11.0f, 22.0f, bpct,
              p->on_surface_variant.r, p->on_surface_variant.g, p->on_surface_variant.b, 1.0f);
    draw_icon(comp, comp->telemetry.wifi_on ? ICON_WIFI : ICON_WIFI_OFF,
-             (float)W - 118.0f - bpw, cy_top, 30.0f,
+             (float)W - 110.0f - bpw, cy_top, 26.0f,
              comp->telemetry.wifi_on ? p->on_surface.r : p->outline.r,
              comp->telemetry.wifi_on ? p->on_surface.g : p->outline.g,
              comp->telemetry.wifi_on ? p->on_surface.b : p->outline.b, 1.0f);
@@ -1030,31 +1191,80 @@ draw_shell_chrome(struct silex_compositor *comp)
       float cy = (float)nav_y + (float)nav_h * 0.5f;
       bool is_active = (k == 0 && comp->overview_active) || (k == 2 && comp->l3_mode == SILEX_L3_DOCK);
       if (is_active || comp->input.pressed_nav_key == k) {
-         /* Material Design 3 Active Indicator Pill */
-         draw_round_rect(comp, cx - 54.0f, cy - 26.0f, 108.0f, 52.0f, 26.0f,
+         /* Material Design 3 Active Indicator Pill (fully wraps center white bar!) */
+         float pill_w = (k == 1) ? 164.0f : 76.0f;
+         float pill_h = 30.0f;
+         draw_round_rect(comp, cx - pill_w * 0.5f, cy - pill_h * 0.5f, pill_w, pill_h, pill_h * 0.5f,
                          p->secondary_container.r, p->secondary_container.g, p->secondary_container.b,
-                         is_active ? 0.98f : 0.60f, 0.0f, 0,0,0,0, 0.0f);
+                         is_active ? 0.98f : 0.65f, 0.0f, 0,0,0,0, 0.0f);
       }
       if (k == 0) {
          /* Left [Overview]: crisp rounded square icon */
          struct m3_rgb ic = is_active ? p->on_secondary_container : p->on_surface_variant;
-         draw_round_rect(comp, cx - 15.0f, cy - 15.0f, 30.0f, 30.0f, 8.0f,
-                         0,0,0,0, 2.8f, ic.r, ic.g, ic.b, 0.95f, 0.0f);
+         draw_round_rect(comp, cx - 11.0f, cy - 11.0f, 22.0f, 22.0f, 6.0f,
+                         0,0,0,0, 2.4f, ic.r, ic.g, ic.b, 0.95f, 0.0f);
       } else if (k == 1) {
-         /* Center [Home Pill]: single-tap returns to L0 Terminal */
+         /* Center [Home Pill]: single-tap returns to L0 Terminal (120px fits cleanly inside 164px capsule) */
          struct m3_rgb hc = comp->kbd_visible ? p->primary : p->on_surface;
-         draw_round_rect(comp, cx - 72.0f, cy - 5.0f, 144.0f, 10.0f, 5.0f,
+         draw_round_rect(comp, cx - 60.0f, cy - 3.5f, 120.0f, 7.0f, 3.5f,
                          hc.r, hc.g, hc.b, 0.95f, 0.0f, 0,0,0,0, 0.0f);
       } else {
          /* Right [Dock]: crisp 2x2 rounded app grid icon */
          struct m3_rgb ic = is_active ? p->on_secondary_container : p->on_surface_variant;
-         draw_icon(comp, ICON_GRID, cx, cy, 34.0f, ic.r, ic.g, ic.b, 0.95f);
+         draw_icon(comp, ICON_GRID, cx, cy, 24.0f, ic.r, ic.g, ic.b, 0.95f);
       }
    }
 }
 
+/* 1:1 Native-Resolution 136px Inter-Variable HD Clock (razor-sharp flagship typography!) */
 static void
-draw_lock_screen(struct silex_compositor *comp)
+draw_hd_clock(struct silex_compositor *comp, float cx, float y, float px_h, const char *str,
+              float r, float g, float b, float a)
+{
+   if (!str || !*str) return;
+   float W = (float)comp->transform.phys_w;
+   float H = (float)comp->transform.phys_h;
+   float sc = px_h / (float)SILEX_CLOCK_FONT_PX_SIZE;
+   float total_w = 0.0f;
+   for (size_t i = 0; str[i]; i++) {
+      uint8_t c = (uint8_t)str[i];
+      if (c >= '0' && c <= ':')
+         total_w += silex_clock_font_glyphs[c - '0'].adv * sc;
+   }
+   float pen_x = cx - total_w * 0.5f;
+   for (size_t i = 0; str[i]; i++) {
+      if (g_clock_vcount + 6 > 128) break;
+      uint8_t c = (uint8_t)str[i];
+      if (c < '0' || c > ':') continue;
+      const struct silex_clock_font_glyph *glp = &silex_clock_font_glyphs[c - '0'];
+      if (glp->w > 0 && glp->h > 0) {
+         float u0 = (float)glp->x / (float)SILEX_CLOCK_FONT_ATLAS_W;
+         float v0 = (float)glp->y / (float)SILEX_CLOCK_FONT_ATLAS_H;
+         float u1 = (float)(glp->x + glp->w) / (float)SILEX_CLOCK_FONT_ATLAS_W;
+         float v1 = (float)(glp->y + glp->h) / (float)SILEX_CLOCK_FONT_ATLAS_H;
+         float px0 = pen_x + (float)glp->xoff * sc;
+         float py0 = y + (float)glp->yoff * sc;
+         float px1 = px0 + (float)glp->w * sc;
+         float py1 = py0 + (float)glp->h * sc;
+         float nx0 = (px0 / W) * 2.0f - 1.0f;
+         float nx1 = (px1 / W) * 2.0f - 1.0f;
+         float ny0 = 1.0f - (py0 / H) * 2.0f;
+         float ny1 = 1.0f - (py1 / H) * 2.0f;
+         struct glyph_vtx *q = &g_clock_batch[g_clock_vcount];
+         q[0] = (struct glyph_vtx){ nx0, ny0, u0, v0, r, g, b, a };
+         q[1] = (struct glyph_vtx){ nx1, ny0, u1, v0, r, g, b, a };
+         q[2] = (struct glyph_vtx){ nx0, ny1, u0, v1, r, g, b, a };
+         q[3] = (struct glyph_vtx){ nx1, ny0, u1, v0, r, g, b, a };
+         q[4] = (struct glyph_vtx){ nx1, ny1, u1, v1, r, g, b, a };
+         q[5] = (struct glyph_vtx){ nx0, ny1, u0, v1, r, g, b, a };
+         g_clock_vcount += 6;
+      }
+      pen_x += glp->adv * sc;
+   }
+}
+
+static void
+draw_lock_screen(struct silex_compositor *comp, float lock_a)
 {
    const struct m3_palette *p = m3_theme_get(comp->theme_idx);
    uint32_t W = comp->transform.phys_w;
@@ -1062,31 +1272,33 @@ draw_lock_screen(struct silex_compositor *comp)
    struct silex_lock *lk = &comp->lock;
    uint32_t now = silex_now_msec();
 
-   /* Deep Material You Surface backdrop */
-   draw_solid_rect(comp, 0, 0, W, H, p->surface.r, p->surface.g, p->surface.b, 1.0f);
+   /* Deep Material You Surface backdrop (smooth unlock fade!) */
+   draw_solid_rect(comp, 0, 0, W, H, p->surface.r, p->surface.g, p->surface.b, lock_a);
 
    /* Top notch-clear status */
-   draw_icon(comp, ICON_LOCK, 46.0f, 38.0f, 28.0f, p->primary.r, p->primary.g, p->primary.b, 0.95f);
-   draw_ios_battery(comp, (float)W - 28.0f, 38.0f, comp->telemetry.battery_pct, comp->telemetry.charging);
+   draw_icon(comp, ICON_LOCK, 46.0f, 34.0f, 26.0f, p->primary.r, p->primary.g, p->primary.b, 0.95f * lock_a);
+   draw_ios_battery(comp, (float)W - 24.0f, 34.0f, comp->telemetry.battery_pct, comp->telemetry.charging);
 
    if (!lk->pin_mode) {
-      float lift = lk->swipe_offset * 130.0f;
-      float fade = 1.0f - lk->swipe_offset * 0.55f;
+      float unlock_lift = (1.0f - lock_a) * 140.0f;
+      float lift = lk->swipe_offset * 150.0f + unlock_lift;
+      float fade = (1.0f - lk->swipe_offset * 0.45f) * lock_a;
+      if (fade < 0.0f) fade = 0.0f;
 
       /* Unified Material You Clock + Date Pill (moves as ONE unit) */
-      draw_round_rect(comp, 48.0f, 124.0f - lift, (float)W - 96.0f, 228.0f, 48.0f,
+      draw_round_rect(comp, 48.0f, 118.0f - lift, (float)W - 96.0f, 232.0f, 48.0f,
                       p->surface_container_low.r, p->surface_container_low.g, p->surface_container_low.b, 0.96f * fade,
                       1.5f, p->outline_variant.r, p->outline_variant.g, p->outline_variant.b, 0.60f * fade, 0.0f);
 
       const char *date_s = comp->telemetry.date_str[0] ? comp->telemetry.date_str : "Silex OS";
-      float dw = measure_text(32.0f, date_s);
-      draw_text(comp, ((float)W - dw) * 0.5f, 154.0f - lift, 32.0f, date_s,
+      float dw = measure_text(30.0f, date_s);
+      draw_text(comp, ((float)W - dw) * 0.5f, 144.0f - lift, 30.0f, date_s,
                 p->on_surface_variant.r, p->on_surface_variant.g, p->on_surface_variant.b, fade);
 
+      /* Razor-sharp 1:1 Native 136px Inter-Variable HD Clock */
       const char *clk = comp->telemetry.clock_str[0] ? comp->telemetry.clock_str : "00:00";
-      float clk_w = measure_text(132.0f, clk);
-      draw_text(comp, ((float)W - clk_w) * 0.5f, 196.0f - lift, 132.0f, clk,
-                p->primary.r, p->primary.g, p->primary.b, fade);
+      draw_hd_clock(comp, (float)W * 0.5f, 188.0f - lift, 136.0f, clk,
+                    p->primary.r, p->primary.g, p->primary.b, fade);
 
       /* Asymmetric Bento Hardware Dashboard in Material You Tonal Surface Containers */
       float by = 382.0f - lift;
@@ -1186,11 +1398,12 @@ draw_lock_screen(struct silex_compositor *comp)
       draw_text(comp, ((float)W - hw) * 0.5f, (float)H - 134.0f - lift * 0.5f,
                 28.0f, hint, p->on_surface_variant.r, p->on_surface_variant.g, p->on_surface_variant.b, 0.90f * fade);
       draw_round_rect(comp, (float)W * 0.5f - 110.0f, (float)H - 54.0f, 220.0f, 10.0f, 5.0f,
-                      p->on_surface.r, p->on_surface.g, p->on_surface.b, 0.85f, 0, 0,0,0,0, 0);
+                      p->on_surface.r, p->on_surface.g, p->on_surface.b, 0.85f * fade, 0, 0,0,0,0, 0);
       return;
    }
 
-   /* Material You PIN Keypad with Circle -> Rounded-Square Morphing Micro-interaction! */
+   /* Material You PIN Keypad with Circle -> Rounded-Square Morphing + Smooth Unlock Fade/Lift! */
+   float pin_lift = (1.0f - lock_a) * 90.0f;
    bool locked_out = (lk->lockout_until_ms && now < lk->lockout_until_ms);
    bool err_flash  = (lk->error_flash_ms && now < lk->error_flash_ms);
    float shake_x = 0.0f;
@@ -1203,7 +1416,7 @@ draw_lock_screen(struct silex_compositor *comp)
                         (err_flash ? "Incorrect Passcode" : "Enter Passcode");
    float pw_t = measure_text(36.0f, prompt);
    struct m3_rgb pc = (locked_out || err_flash) ? p->error : p->on_surface;
-   draw_text(comp, ((float)W - pw_t) * 0.5f + shake_x * 0.5f, 200.0f, 36.0f, prompt, pc.r, pc.g, pc.b, 1.0f);
+   draw_text(comp, ((float)W - pw_t) * 0.5f + shake_x * 0.5f, 200.0f - pin_lift, 36.0f, prompt, pc.r, pc.g, pc.b, lock_a);
 
    /* M3 PIN Dots with pop-in scale & wrong-PIN shake */
    int target_len = (int)strlen(lk->expected_pin);
@@ -1218,12 +1431,12 @@ draw_lock_screen(struct silex_compositor *comp)
       }
       float dsz = 28.0f * pop;
       float dcx = (float)(start_x + i * dot_sp) + 14.0f + shake_x;
-      float dcy = 310.0f;
+      float dcy = 310.0f - pin_lift;
       struct m3_rgb dc = err_flash ? p->error : p->primary;
       draw_round_rect(comp, dcx - dsz * 0.5f, dcy - dsz * 0.5f, dsz, dsz, dsz * 0.5f,
                       filled ? dc.r : 0.0f, filled ? dc.g : 0.0f, filled ? dc.b : 0.0f,
-                      filled ? 0.99f : 0.0f,
-                      2.2f, dc.r, dc.g, dc.b, 0.85f, 0.0f);
+                      filled ? 0.99f * lock_a : 0.0f,
+                      2.2f, dc.r, dc.g, dc.b, 0.85f * lock_a, 0.0f);
    }
 
    static const char *labels[12] = {
@@ -1242,7 +1455,7 @@ draw_lock_screen(struct silex_compositor *comp)
    for (int i = 0; i < 12; i++) {
       int col = i % 3, row = i / 3;
       float cx = (float)(gx + col * cw) + (float)cw * 0.5f;
-      float cy = (float)(gy + row * ch) + (float)ch * 0.5f;
+      float cy = (float)(gy + row * ch) + (float)ch * 0.5f - pin_lift;
       float press_t = 0.0f;
       if (lk->pressed_key == i && lk->press_until_ms && now < lk->press_until_ms)
          press_t = (float)(lk->press_until_ms - now) / 180.0f;
@@ -1259,22 +1472,22 @@ draw_lock_screen(struct silex_compositor *comp)
          float tg = p->on_surface.g * (1.0f - press_t) + p->on_primary_container.g * press_t;
          float tb = p->on_surface.b * (1.0f - press_t) + p->on_primary_container.b * press_t;
          draw_round_rect(comp, cx - dia * 0.5f, cy - dia * 0.5f, dia, dia, morph_r,
-                         br, bg, bb, 0.98f, 0.0f, 0,0,0,0, 0.0f);
+                         br, bg, bb, 0.98f * lock_a, 0.0f, 0,0,0,0, 0.0f);
          float tw = measure_text(54.0f, labels[i]);
-         draw_text(comp, cx - tw * 0.5f, cy - 27.0f, 54.0f, labels[i], tr, tg, tb, 1.0f);
+         draw_text(comp, cx - tw * 0.5f, cy - 27.0f, 54.0f, labels[i], tr, tg, tb, lock_a);
       } else if (i == 9) {
          draw_round_rect(comp, cx - dia * 0.5f, cy - dia * 0.5f, dia, dia, morph_r,
                          p->secondary_container.r, p->secondary_container.g, p->secondary_container.b,
-                         0.35f + 0.55f * press_t, 0.0f, 0,0,0,0, 0.0f);
+                         (0.35f + 0.55f * press_t) * lock_a, 0.0f, 0,0,0,0, 0.0f);
          float tw = measure_text(28.0f, "Cancel");
          draw_text(comp, cx - tw * 0.5f, cy - 14.0f, 28.0f, "Cancel",
-                   p->on_secondary_container.r, p->on_secondary_container.g, p->on_secondary_container.b, 0.95f);
+                   p->on_secondary_container.r, p->on_secondary_container.g, p->on_secondary_container.b, 0.95f * lock_a);
       } else {
          draw_round_rect(comp, cx - dia * 0.5f, cy - dia * 0.5f, dia, dia, morph_r,
                          p->secondary_container.r, p->secondary_container.g, p->secondary_container.b,
-                         0.35f + 0.55f * press_t, 0.0f, 0,0,0,0, 0.0f);
+                         (0.35f + 0.55f * press_t) * lock_a, 0.0f, 0,0,0,0, 0.0f);
          draw_icon(comp, ICON_BACKSPACE, cx, cy, 42.0f + 4.0f * press_t,
-                   p->on_secondary_container.r, p->on_secondary_container.g, p->on_secondary_container.b, 0.95f);
+                   p->on_secondary_container.r, p->on_secondary_container.g, p->on_secondary_container.b, 0.95f * lock_a);
       }
    }
 }
@@ -1300,9 +1513,9 @@ draw_volume_hud(struct silex_compositor *comp)
                    p->surface_container_high.r, p->surface_container_high.g, p->surface_container_high.b, 0.97f * a,
                    1.5f, p->outline_variant.r, p->outline_variant.g, p->outline_variant.b, 0.70f * a, 0.0f);
 
-   /* Inner track + M3 primary active fill from bottom up */
+   /* Inner track + M3 primary active fill from bottom up (touch-draggable!) */
    float tx = hx + 16.0f, tw = hw - 32.0f;
-   float ty = hy + 24.0f, th = hh - 88.0f;
+   float ty = hy + 24.0f, th = hh - 94.0f;
    draw_round_rect(comp, tx, ty, tw, th, tw * 0.5f,
                    p->surface_container_highest.r, p->surface_container_highest.g, p->surface_container_highest.b,
                    0.98f * a, 0, 0,0,0,0, 0);
@@ -1312,11 +1525,8 @@ draw_volume_hud(struct silex_compositor *comp)
       draw_round_rect(comp, tx, ty + th - fh, tw, fh, tw * 0.5f,
                       p->primary.r, p->primary.g, p->primary.b, 0.99f * a, 0, 0,0,0,0, 0);
    }
-
-   char vstr[8];
-   snprintf(vstr, sizeof(vstr), "%d", comp->telemetry.volume_pct);
-   float vw = measure_text(24.0f, vstr);
-   draw_text(comp, hx + (hw - vw) * 0.5f, hy + hh - 46.0f, 24.0f, vstr,
+   draw_icon(comp, comp->telemetry.volume_pct == 0 ? ICON_VOLUME_MUTE : ICON_VOLUME,
+             hx + hw * 0.5f, hy + hh - 38.0f, 30.0f,
              p->on_surface.r, p->on_surface.g, p->on_surface.b, a);
 }
 
@@ -1377,18 +1587,30 @@ silex_gl_render_frame(struct silex_compositor *comp)
    const struct m3_palette *p = m3_theme_get(comp->theme_idx);
    glViewport(0, 0, (GLsizei)W, (GLsizei)H);
    glDisable(GL_SCISSOR_TEST);
+   if (!comp->drm.powered_on) {
+      /* Pure black frame for incell sleep */
+      glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+      glClear(GL_COLOR_BUFFER_BIT);
+      eglSwapBuffers(gl->dpy, gl->surf);
+      return;
+   }
    glClearColor(p->surface.r, p->surface.g, p->surface.b, 1.0f);
    glClear(GL_COLOR_BUFFER_BIT);
 
    bind_quad_vbo(gl);
 
+   gl->vbo_ring_idx = (gl->vbo_ring_idx + 1U) % 3U;
+   g_sdf_vcount = 0;
    g_text_vcount = 0;
+   g_clock_vcount = 0;
    g_icon_vcount = 0;
 
-   /* Draw active foreground L0 or L1 surface (with zero-overdraw pure dimming when L3/Overview open!) */
-   if (!comp->is_locked) {
+   /* Draw active foreground L0 or L1 surface (fades in sync with Overview & dims for L3/Power Menu!) */
+   if (!comp->is_locked || comp->lock_alpha < 0.99f) {
       float bg_cover = comp->anim.l3_alpha > comp->anim.ov_alpha ? comp->anim.l3_alpha : comp->anim.ov_alpha;
-      float bg_dim  = 1.0f - 0.80f * bg_cover;   /* clean 20% brightness dimming, no blur */
+      if (comp->power_menu_active && bg_cover < 0.85f) bg_cover = 0.85f;
+      float bg_dim  = 1.0f - 0.88f * bg_cover;   /* clean 12% brightness dimming in-shader, zero extra full-screen quad! */
+      float fg_alpha = 1.0f - comp->anim.ov_alpha; /* synchronized fade-out during multitasking! */
       float bg_blur = 0.0f;
 
       struct silex_surface *fg = (comp->active_l1 && comp->active_l1->mapped)
@@ -1397,23 +1619,22 @@ silex_gl_render_frame(struct silex_compositor *comp)
                             ? (uint32_t)((float)comp->safe_area.kbd_px * comp->anim.kbd_pos) : 0;
       uint32_t slot_h = (H > comp->safe_area.top_px + comp->safe_area.bottom_px + kbd_anim_h)
                         ? (H - comp->safe_area.top_px - comp->safe_area.bottom_px - kbd_anim_h) : 200;
-      if (fg && fg->mapped) {
+      if (fg && fg->mapped && fg_alpha > 0.01f) {
          GLuint tex = fg->dmabuf ? fg->dmabuf->gl_tex : fg->shm_tex;
          if (tex) {
-            /* Always fill smoothly right down to the sliding keyboard top edge (zero detached gap!) */
             draw_tex_rect_fx(comp, tex, 0, (int32_t)comp->safe_area.top_px, W, slot_h,
-                             1.0f, true, bg_dim, bg_blur);
+                             fg_alpha, fg_alpha >= 0.999f, bg_dim, bg_blur);
          }
       }
 
       /* Draw L2 Keyboard sliding smoothly from bottom with its own background synced */
-      if (comp->l2_surface && comp->l2_surface->mapped && comp->anim.kbd_pos > 0.01f) {
+      if (comp->l2_surface && comp->l2_surface->mapped && comp->anim.kbd_pos > 0.01f && fg_alpha > 0.01f) {
          struct silex_surface *k = comp->l2_surface;
          GLuint tex = k->dmabuf ? k->dmabuf->gl_tex : k->shm_tex;
          if (tex) {
             int32_t slide_y = (int32_t)(H - comp->safe_area.bottom_px) - (int32_t)kbd_anim_h;
             draw_tex_rect_fx(comp, tex, 0, slide_y, W, comp->safe_area.kbd_px,
-                             1.0f, true, bg_dim, bg_blur);
+                             fg_alpha, fg_alpha >= 0.999f, bg_dim, bg_blur);
          }
       }
    }
@@ -1421,7 +1642,7 @@ silex_gl_render_frame(struct silex_compositor *comp)
    /* Built-in Top Status Bar + Overview + L3 Overlays + L4 3-Key Nav Bar */
    draw_shell_chrome(comp);
 
-   /* Draw L5 Lock surface (or built-in failsafe iOS-style Lock Screen) on absolute top */
+   /* Draw L5 Lock surface (with smooth spring unlock fade-out!) */
    bool drew_ext_lock = false;
    struct silex_surface *s;
    wl_list_for_each(s, &comp->surfaces, link) {
@@ -1433,17 +1654,46 @@ silex_gl_render_frame(struct silex_compositor *comp)
          drew_ext_lock = true;
       }
    }
-   if (comp->is_locked && !drew_ext_lock)
-      draw_lock_screen(comp);
+   float la = comp->is_locked ? 1.0f : comp->lock_alpha;
+   if (la > 0.01f && !drew_ext_lock)
+      draw_lock_screen(comp, la);
 
-   /* Floating Volume HUD & Long-Press Power Menu (always on absolute top!) */
+   /* Floating Volume HUD */
    draw_volume_hud(comp);
-   draw_power_menu(comp);
 
-   /* Flush ALL text & SF icons in 2 single batched draw calls (zero VBO race, zero drop!) */
+   /* Flush background UI text/icons BEFORE Power Menu so Power Menu scrim properly darkens everything! */
    flush_ui_batches(comp);
 
+   if (comp->power_menu_active) {
+      draw_power_menu(comp);
+      flush_ui_batches(comp);
+   }
+
+   /* Hardware-accelerated Eye Care Warm Color-Temperature Filter (4200K multiply, zero FBO overhead!) */
+   if (comp->telemetry.eye_care_on) {
+      float ndc[4] = { -1.0f, -1.0f, 2.0f, 2.0f };
+      glEnable(GL_BLEND);
+      glBlendFunc(GL_DST_COLOR, GL_ZERO);
+      bind_quad_vbo(gl);
+      glUseProgram(gl->prog_solid);
+      glUniform4fv(gl->u_solid_rect, 1, ndc);
+      glUniform4f(gl->u_solid_color, 1.00f, 0.86f, 0.66f, 1.0f);
+      glDrawArrays(GL_TRIANGLES, 0, 6);
+   }
+
    glDisable(GL_BLEND);
+   if (gl->last_fence_fd >= 0) {
+      close(gl->last_fence_fd);
+      gl->last_fence_fd = -1;
+   }
+   if (gl->create_sync && gl->destroy_sync && gl->dup_native_fence_fd && comp->drm.props.plane_in_fence_fd) {
+      EGLSyncKHR sync = gl->create_sync(gl->dpy, EGL_SYNC_NATIVE_FENCE_ANDROID, NULL);
+      if (sync != EGL_NO_SYNC_KHR) {
+         glFlush();
+         gl->last_fence_fd = gl->dup_native_fence_fd(gl->dpy, sync);
+         gl->destroy_sync(gl->dpy, sync);
+      }
+   }
    eglSwapBuffers(gl->dpy, gl->surf);
 }
 

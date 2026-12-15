@@ -4,9 +4,9 @@ import math
 
 ICON_SZ = 64
 COLS = 8
-ROWS = 2
+ROWS = 3
 ATLAS_W = ICON_SZ * COLS  # 512
-ATLAS_H = ICON_SZ * ROWS  # 128
+ATLAS_H = ICON_SZ * ROWS  # 192
 
 def clamp(x, lo, hi):
     return lo if x < lo else (hi if x > hi else x)
@@ -147,20 +147,97 @@ def icon_sdf(idx, x, y):
             sd_seg(x, y,  0.04,  0.34,  0.54, 0.34) - 0.07,
         )
 
-    if idx == 15:  # App Grid 2x2 rounded squares
+    if idx == 15:  # App Grid 2x2 rounded squares (M3)
         return min(
-            sd_box(x, y, -0.32, -0.32, 0.22, 0.22, 0.08),
-            sd_box(x, y,  0.32, -0.32, 0.22, 0.22, 0.08),
-            sd_box(x, y, -0.32,  0.32, 0.22, 0.22, 0.08),
-            sd_box(x, y,  0.32,  0.32, 0.22, 0.22, 0.08),
+            sd_box(x, y, -0.32, -0.32, 0.22, 0.22, 0.10),
+            sd_box(x, y,  0.32, -0.32, 0.22, 0.22, 0.10),
+            sd_box(x, y, -0.32,  0.32, 0.22, 0.22, 0.10),
+            sd_box(x, y,  0.32,  0.32, 0.22, 0.22, 0.10),
         )
+
+    if idx == 16 or idx == 17:  # Speaker Volume (16=on, 17=mute)
+        # Rounded speaker body + cone
+        body = sd_box(x, y, -0.44, 0.0, 0.16, 0.22, 0.07)
+        # Tapered horn polygon approximated via SDF union of segments/half-planes
+        horn = max(
+            x - 0.04,
+            -0.38 - x,
+            abs(y) - (0.22 + clamp((x + 0.36) / 0.40, 0.0, 1.0) * 0.32)
+        ) - 0.04
+        d = min(body, horn)
+        if idx == 16:
+            # 2 crisp rounded sound wave arcs
+            ang = math.atan2(y, x - 0.10)
+            for rad in (0.30, 0.56):
+                if -0.82 <= ang <= 0.82:
+                    d = min(d, abs(math.hypot(x - 0.10, y) - rad) - 0.068)
+                else:
+                    for cap in (-0.82, 0.82):
+                        cx, cy = 0.10 + rad * math.cos(cap), rad * math.sin(cap)
+                        d = min(d, sd_circle(x, y, cx, cy, 0.068))
+        else:
+            d = min(d, sd_seg(x, y, 0.22, -0.26, 0.68, 0.26) - 0.068)
+            d = min(d, sd_seg(x, y, 0.68, -0.26, 0.22, 0.26) - 0.068)
+        return d
+
+    if idx == 18:  # Bluetooth rune (M3 rounded)
+        return min(
+            sd_seg(x, y,  0.0, -0.66,  0.0,  0.66) - 0.068,
+            sd_seg(x, y,  0.0, -0.66,  0.42, -0.30) - 0.068,
+            sd_seg(x, y,  0.42, -0.30, -0.38,  0.32) - 0.068,
+            sd_seg(x, y,  0.0,  0.66,  0.42,  0.30) - 0.068,
+            sd_seg(x, y,  0.42,  0.30, -0.38, -0.32) - 0.068,
+        )
+
+    if idx == 19:  # Flashlight / Torch (M3 rounded)
+        head = sd_box(x, y, 0.0, -0.46, 0.34, 0.16, 0.08)
+        neck = sd_box(x, y, 0.0, -0.22, 0.22, 0.14, 0.06)
+        handle = sd_box(x, y, 0.0, 0.24, 0.17, 0.42, 0.09)
+        btn = sd_circle(x, y, 0.0, 0.08, 0.07)
+        return max(min(head, neck, handle), -btn)
+
+    if idx == 20:  # Eye Care (rounded eye + pupil)
+        # Almond eye shape via intersection of two offset circles
+        c1 = sd_circle(x, y, 0.0,  0.52, 0.92)
+        c2 = sd_circle(x, y, 0.0, -0.52, 0.92)
+        eye = max(c1, c2)
+        pupil = sd_circle(x, y, 0.0, 0.0, 0.22)
+        return max(eye, -pupil)
+
+    if idx == 21:  # Vibrate (phone + side waves)
+        phone = abs(sd_box(x, y, 0.0, 0.0, 0.26, 0.48, 0.10)) - 0.065
+        w1 = sd_seg(x, y, -0.50, -0.28, -0.50, 0.28) - 0.062
+        w2 = sd_seg(x, y, -0.70, -0.16, -0.70, 0.16) - 0.062
+        w3 = sd_seg(x, y,  0.50, -0.28,  0.50, 0.28) - 0.062
+        w4 = sd_seg(x, y,  0.70, -0.16,  0.70, 0.16) - 0.062
+        return min(phone, w1, w2, w3, w4)
+
+    if idx == 22:  # Power symbol
+        ang = math.atan2(y, x)
+        if ang < -2.10 or ang > -1.04:
+            ring = abs(math.hypot(x, y) - 0.50) - 0.072
+        else:
+            ring = min(
+                sd_circle(x, y, 0.50 * math.cos(-2.10), 0.50 * math.sin(-2.10), 0.072),
+                sd_circle(x, y, 0.50 * math.cos(-1.04), 0.50 * math.sin(-1.04), 0.072),
+            )
+        stem = sd_seg(x, y, 0.0, -0.66, 0.0, -0.10) - 0.072
+        return min(ring, stem)
+
+    if idx == 23:  # M3 Theme Palette / Sparkle
+        outer = sd_circle(x, y, 0.0, 0.0, 0.62)
+        cut = sd_circle(x, y, 0.36, 0.36, 0.30)
+        d = max(outer, -cut)
+        for dx, dy in ((-0.26, -0.18), (0.04, -0.32), (0.28, -0.12), (-0.22, 0.16)):
+            d = max(d, -sd_circle(x, y, dx, dy, 0.10))
+        return d
 
     return 1.0
 
 def main():
     atlas = bytearray(ATLAS_W * ATLAS_H)
     px_scale = 2.0 / ICON_SZ
-    for idx in range(16):
+    for idx in range(COLS * ROWS):
         gx = (idx % COLS) * ICON_SZ
         gy = (idx // COLS) * ICON_SZ
         for py in range(ICON_SZ):
@@ -189,6 +266,8 @@ def main():
             "ICON_LOCK", "ICON_KEYBOARD", "ICON_SHIFT", "ICON_BACKSPACE",
             "ICON_ENTER", "ICON_LEFT", "ICON_DOWN", "ICON_UP",
             "ICON_RIGHT", "ICON_CLOSE", "ICON_TERMINAL", "ICON_GRID",
+            "ICON_VOLUME", "ICON_VOLUME_MUTE", "ICON_BLUETOOTH", "ICON_TORCH",
+            "ICON_EYE_CARE", "ICON_VIBRATE", "ICON_POWER", "ICON_PALETTE",
         ]
         for i, n in enumerate(names):
             f.write(f"   {n} = {i},\n")

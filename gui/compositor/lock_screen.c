@@ -38,6 +38,8 @@ silex_lock_engage(struct silex_compositor *comp)
 {
    if (comp->is_locked) return;
    comp->is_locked = true;
+   comp->lock_alpha = 1.0f;
+   comp->lock_vel = 0.0f;
    comp->l3_mode = SILEX_L3_NONE;
    comp->overview_active = false;
    comp->dragging_brightness = false;
@@ -79,12 +81,13 @@ lock_try_digit(struct silex_compositor *comp, char digit)
 
    if (lk->pin_len == target_len) {
       if (strcmp(lk->pin_buf, lk->expected_pin) == 0) {
-         /* Unlock! */
+         /* Unlock with smooth spring fade-out animation (keep pin_mode=true during fade so PIN keypad fades out cleanly without flashing clock!) */
          lk->fail_count = 0;
          lk->pin_len = 0;
          lk->pin_buf[0] = '\0';
-         lk->pin_mode = false;
          comp->is_locked = false;
+         comp->lock_alpha = 1.0f;
+         comp->lock_vel = -2.2f;
          silex_shell_relayout(comp);
          silex_drm_schedule_repaint(comp);
       } else {
@@ -162,8 +165,11 @@ silex_lock_touch_motion(struct silex_compositor *comp, double x, double y)
    if (!lk->pin_mode && lk->swiping) {
       double dy = lk->swipe_start_y - y;
       if (dy < 0.0) dy = 0.0;
-      lk->swipe_offset = (float)(dy / 220.0);
-      if (lk->swipe_offset > 1.0f) lk->swipe_offset = 1.0f;
+      /* Soft rubber-band curve for natural Android/iOS swipe-to-unlock feel */
+      float raw = (float)(dy / 260.0);
+      if (raw > 1.0f) raw = 1.0f + (raw - 1.0f) * 0.25f;
+      if (raw > 1.25f) raw = 1.25f;
+      lk->swipe_offset = raw;
       silex_drm_schedule_repaint(comp);
    }
 }
@@ -175,12 +181,13 @@ silex_lock_touch_up(struct silex_compositor *comp, double x, double y)
    struct silex_lock *lk = &comp->lock;
    if (!lk->pin_mode && lk->swiping) {
       lk->swiping = false;
-      if (lk->swipe_offset >= 0.45f) {
+      if (lk->swipe_offset >= 0.38f) {
          lk->pin_mode = true;
          lk->pin_len = 0;
          lk->pin_buf[0] = '\0';
+         lk->swipe_offset = 0.0f;
       }
-      lk->swipe_offset = 0.0f;
+      /* If < 0.38f, leave swipe_offset > 0 so spring animation rebounds smoothly to 0! */
       silex_drm_schedule_repaint(comp);
    }
 }

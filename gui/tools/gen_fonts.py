@@ -125,6 +125,65 @@ def bake_font(ttf_path, px_size, out_h, prefix, atlas_w, atlas_h, weight=None):
         f.write("};\n\n#endif\n")
     print(f"Generated {out_h}: {atlas_w}x{atlas_h}, used_y={pen_y + row_h}")
 
+def bake_clock_font(ttf_path, px_size, out_h, prefix, atlas_w, atlas_h, weight=600):
+    lib = ctypes.c_void_p()
+    assert ft.FT_Init_FreeType(ctypes.byref(lib)) == 0
+    face = ctypes.POINTER(FT_FaceRec)()
+    assert ft.FT_New_Face(lib, ttf_path.encode(), 0, ctypes.byref(face)) == 0
+    if weight is not None:
+        coords = (ctypes.c_long * 1)(weight << 16)
+        ft.FT_Set_Var_Design_Coordinates(face, 1, coords)
+    assert ft.FT_Set_Pixel_Sizes(face, 0, px_size) == 0
+
+    atlas = bytearray(atlas_w * atlas_h)
+    glyphs = []
+    pen_x, pen_y, row_h = 2, 2, 0
+    ascender = int(round(px_size * 0.78))
+
+    for code in range(ord('0'), ord(':') + 1):  # '0'..'9', ':' (11 glyphs)
+        idx = ft.FT_Get_Char_Index(face, code)
+        assert ft.FT_Load_Glyph(face, idx, FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL) == 0
+        slot = face.contents.glyph.contents
+        bm = slot.bitmap
+        bw, bh = int(bm.width), int(bm.rows)
+        if pen_x + bw + 2 >= atlas_w:
+            pen_x = 2
+            pen_y += row_h + 2
+            row_h = 0
+        assert pen_y + bh + 2 < atlas_h, f"Clock atlas overflow at {chr(code)}"
+        for r in range(bh):
+            for c in range(bw):
+                atlas[(pen_y + r) * atlas_w + (pen_x + c)] = bm.buffer[r * abs(bm.pitch) + c]
+        adv = slot.advance.x / 64.0
+        glyphs.append((pen_x, pen_y, bw, bh, slot.bitmap_left, ascender - slot.bitmap_top, adv))
+        pen_x += bw + 2
+        if bh > row_h:
+            row_h = bh
+
+    ft.FT_Done_Face(face)
+    ft.FT_Done_FreeType(lib)
+
+    with open(out_h, "w") as f:
+        f.write(f"#ifndef {prefix.upper()}_H\n#define {prefix.upper()}_H\n#include <stdint.h>\n\n")
+        f.write(f"#define {prefix.upper()}_ATLAS_W {atlas_w}\n")
+        f.write(f"#define {prefix.upper()}_ATLAS_H {atlas_h}\n")
+        f.write(f"#define {prefix.upper()}_PX_SIZE {px_size}\n\n")
+        f.write(f"struct {prefix}_glyph {{\n")
+        f.write("   uint16_t x, y, w, h;\n")
+        f.write("   int16_t xoff, yoff;\n")
+        f.write("   float adv;\n")
+        f.write("};\n\n")
+        f.write(f"static const struct {prefix}_glyph {prefix}_glyphs[11] = {{\n")
+        for g in glyphs:
+            f.write(f"   {{ {g[0]}, {g[1]}, {g[2]}, {g[3]}, {g[4]}, {g[5]}, {g[6]:.2f}f }},\n")
+        f.write("};\n\n")
+        f.write(f"static const uint8_t {prefix}_atlas[{atlas_w * atlas_h}] = {{\n")
+        for i in range(0, len(atlas), 24):
+            chunk = ",".join(str(b) for b in atlas[i:i+24])
+            f.write(f"   {chunk},\n")
+        f.write("};\n\n#endif\n")
+    print(f"Generated {out_h}: {atlas_w}x{atlas_h}, used_y={pen_y + row_h}")
+
 if __name__ == "__main__":
     bake_font(
         "/mnt/c/Users/31806/Documents/AI_Project/Redmi_9A/silex-linux-recovery/assets/fonts/Inter-Variable.ttf",
@@ -133,6 +192,14 @@ if __name__ == "__main__":
         "silex_ui_font",
         512, 384,
         weight=500,
+    )
+    bake_clock_font(
+        "/mnt/c/Users/31806/Documents/AI_Project/Redmi_9A/silex-linux-recovery/assets/fonts/Inter-Variable.ttf",
+        136,
+        "/mnt/c/Users/31806/Documents/AI_Project/Redmi_9A/silex-linux-dandelion/gui/clients/font_clock_hd.h",
+        "silex_clock_font",
+        512, 256,
+        weight=600,
     )
     bake_font(
         "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",

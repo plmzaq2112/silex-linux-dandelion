@@ -9,7 +9,7 @@ CFLAGS := -O2 -Wall -Wextra -Wno-unused-parameter -std=gnu11 \
           -Icompositor -Iclients -Icommon -I$(GEN_DIR) \
           $(shell $(PKGCFG) --cflags wayland-server libdrm gbm egl glesv2 libinput libudev xkbcommon)
 
-LDFLAGS := $(shell $(PKGCFG) --libs wayland-server libdrm gbm egl glesv2 libinput libudev xkbcommon) -lm
+LDFLAGS := $(shell $(PKGCFG) --libs wayland-server libdrm gbm egl glesv2 libinput libudev xkbcommon) -lm -lpthread
 
 CLIENT_CFLAGS := -O2 -Wall -Wextra -Wno-unused-parameter -std=gnu11 \
                  -I$(GEN_DIR) -Iclients -Icommon \

@@ -7,6 +7,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <wayland-server-protocol.h>
 
@@ -115,14 +116,19 @@ drm_fb_from_dmabuf(struct silex_drm *drm, struct silex_dmabuf *db)
       return 0;
 
    uint32_t handle = 0;
-   if (drmPrimeFDToHandle(drm->fd, db->fd, &handle) != 0)
+   if (drmPrimeFDToHandle(drm->fd, db->fd, &handle) != 0) {
+      static bool logged = false;
+      if (!logged) { fprintf(stderr, "[silex-drm] PrimeFDToHandle failed: %s (fmt=0x%x %ux%u)\n", strerror(errno), fmt, db->width, db->height); logged = true; }
       return 0;
+   }
 
    uint32_t handles[4] = { handle, 0, 0, 0 };
    uint32_t strides[4] = { db->stride, 0, 0, 0 };
    uint32_t offsets[4] = { db->offset, 0, 0, 0 };
    uint32_t fb_id = 0;
    if (drmModeAddFB2(drm->fd, db->width, db->height, fmt, handles, strides, offsets, &fb_id, 0) != 0) {
+      static bool logged = false;
+      if (!logged) { fprintf(stderr, "[silex-drm] AddFB2 failed: %s (fmt=0x%x %ux%u stride=%u)\n", strerror(errno), fmt, db->width, db->height, db->stride); logged = true; }
       struct drm_gem_close gc = { .handle = handle };
       ioctl(drm->fd, DRM_IOCTL_GEM_CLOSE, &gc);
       return 0;
@@ -179,13 +185,90 @@ find_direct_scanout_candidate(struct silex_compositor *comp)
    return cand;
 }
 
+/* Check if active foreground client qualifies for MTK disp_ovl0 Hardware Overlay (0ms GPU!) */
+static struct silex_surface *
+find_hw_overlay_candidate(struct silex_compositor *comp, uint32_t *out_y, uint32_t *out_h)
+{
+   struct silex_drm *drm = &comp->drm;
+   if (!drm->ovl_plane_id || !drm->current_bo || drm->sw_mode || drm->modeset_needed)
+      return NULL;
+   if (comp->is_locked || comp->lock_alpha > 0.01f)
+      return NULL;
+   if (comp->l3_mode != SILEX_L3_NONE || comp->anim.l3_alpha > 0.01f)
+      return NULL;
+   if (comp->overview_active || comp->anim.ov_alpha > 0.01f)
+      return NULL;
+   if (comp->power_menu_active || comp->telemetry.eye_care_on)
+      return NULL;
+   if (comp->vol_hud_until_ms || comp->back_edge_prog > 0.02f)
+      return NULL;
+   if (comp->kbd_visible || comp->anim.kbd_pos > 0.01f)
+      return NULL;
+
+   struct silex_surface *fg = (comp->active_l1 && comp->active_l1->mapped)
+                              ? comp->active_l1 : comp->l0_surface;
+   if (!fg || !fg->mapped || !fg->dmabuf || !fg->buffer_res)
+      return NULL;
+   if (fg->dmabuf->modifier != DRM_FORMAT_MOD_LINEAR &&
+       fg->dmabuf->modifier != DRM_FORMAT_MOD_INVALID)
+      return NULL;
+
+   uint32_t W = comp->transform.phys_w;
+   uint32_t H = comp->transform.phys_h;
+   uint32_t top = comp->safe_area.top_px;
+   uint32_t bot = comp->safe_area.bottom_px;
+   uint32_t slot_h = (H > top + bot) ? (H - top - bot) : 200;
+
+   /* MTK disp_ovl0 requires 1:1 unscaled exact pixel match */
+   if (fg->dmabuf->width != W || fg->dmabuf->height != slot_h)
+      return NULL;
+
+   *out_y = top;
+   *out_h = slot_h;
+   return fg;
+}
+
 static bool
-drm_atomic_commit_fb(struct silex_compositor *comp, uint32_t fb_id)
+drm_atomic_commit_overlay(struct silex_compositor *comp, uint32_t ovl_fb_id,
+                          uint32_t crtc_x, uint32_t crtc_y, uint32_t w, uint32_t h)
 {
    struct silex_drm *drm = &comp->drm;
    drmModeAtomicReq *req = drmModeAtomicAlloc();
    if (!req)
       return false;
+
+   drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_fb_id, ovl_fb_id);
+   drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_crtc_id, drm->crtc_id);
+   drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_src_x, 0);
+   drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_src_y, 0);
+   drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_src_w, (uint64_t)w << 16);
+   drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_src_h, (uint64_t)h << 16);
+   drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_crtc_x, crtc_x);
+   drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_crtc_y, crtc_y);
+   drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_crtc_w, w);
+   drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_crtc_h, h);
+
+   int ret = drmModeAtomicCommit(drm->fd, req, DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, comp);
+   drmModeAtomicFree(req);
+   if (ret != 0) {
+      static bool logged = false;
+      if (!logged) { fprintf(stderr, "[silex-drm] OVL AtomicCommit failed: %s (plane=%u fb=%u %ux%u@%u,%u)\n", strerror(errno), drm->ovl_plane_id, ovl_fb_id, w, h, crtc_x, crtc_y); logged = true; }
+      return false;
+   }
+   drm->ovl_active = true;
+   drm->page_flip_pending = true;
+   return true;
+}
+
+static bool
+drm_atomic_commit_fb(struct silex_compositor *comp, uint32_t fb_id, int in_fence_fd)
+{
+   struct silex_drm *drm = &comp->drm;
+   drmModeAtomicReq *req = drmModeAtomicAlloc();
+   if (!req) {
+      if (in_fence_fd >= 0) close(in_fence_fd);
+      return false;
+   }
 
    uint32_t flags = DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT;
    if (drm->modeset_needed) {
@@ -205,18 +288,40 @@ drm_atomic_commit_fb(struct silex_compositor *comp, uint32_t fb_id)
    drmModeAtomicAddProperty(req, drm->plane_id, drm->props.plane_crtc_y, 0);
    drmModeAtomicAddProperty(req, drm->plane_id, drm->props.plane_crtc_w, drm->mode.hdisplay);
    drmModeAtomicAddProperty(req, drm->plane_id, drm->props.plane_crtc_h, drm->mode.vdisplay);
+   if (drm->props.plane_in_fence_fd && in_fence_fd >= 0)
+      drmModeAtomicAddProperty(req, drm->plane_id, drm->props.plane_in_fence_fd, (uint64_t)in_fence_fd);
+   /* Atomically disable hardware overlay plane when falling back to primary GLES3 composition */
+   if (drm->ovl_plane_id && drm->ovl_active) {
+      drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_fb_id, 0);
+      drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_crtc_id, 0);
+   }
 
    int ret = drmModeAtomicCommit(drm->fd, req, flags, comp);
    drmModeAtomicFree(req);
+   if (in_fence_fd >= 0) close(in_fence_fd);
    if (ret != 0) {
       fprintf(stderr, "[silex-drm] AtomicCommit(fb=%u, flags=0x%x) failed: %s\n",
               fb_id, flags, strerror(errno));
       return false;
    }
+   drm->ovl_active = false;
    drm->modeset_needed = false;
    drm->page_flip_pending = true;
    return true;
 }
+
+static uint64_t
+perf_now_us(void)
+{
+   struct timespec ts;
+   clock_gettime(CLOCK_MONOTONIC, &ts);
+   return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+}
+
+static uint64_t g_perf_win_start_us = 0;
+static uint64_t g_perf_render_sum_us = 0;
+static uint64_t g_perf_commit_sum_us = 0;
+static uint32_t g_perf_frames = 0;
 
 static void
 drm_present_frame(struct silex_compositor *comp)
@@ -231,13 +336,44 @@ drm_present_frame(struct silex_compositor *comp)
    }
    comp->output_dirty = anim_more;
 
-   /* Fast-path 1: Direct Scanout */
+   /* Fast-path 1: Fullscreen Direct Scanout */
    struct silex_surface *ds = find_direct_scanout_candidate(comp);
    if (ds) {
       uint32_t ds_fb = drm_fb_from_dmabuf(drm, ds->dmabuf);
-      if (ds_fb && drm_atomic_commit_fb(comp, ds_fb)) {
+      if (ds_fb && drm_atomic_commit_fb(comp, ds_fb, -1)) {
          drm->scanout_buf_next = ds->buffer_res;
          drm->direct_scanout_frames++;
+         return;
+      }
+   }
+
+   /* Fast-path 1.5: MTK disp_ovl0 Hardware Multi-Plane Overlay (0.00 ms GPU compositor time!) */
+   uint32_t ovl_y = 0, ovl_h = 0;
+   struct silex_surface *ovl = (!comp->chrome_dirty) ? find_hw_overlay_candidate(comp, &ovl_y, &ovl_h) : NULL;
+   if (ovl) {
+      uint64_t t0 = perf_now_us();
+      uint32_t ovl_fb = drm_fb_from_dmabuf(drm, ovl->dmabuf);
+      if (ovl_fb && drm_atomic_commit_overlay(comp, ovl_fb, 0, ovl_y, comp->transform.phys_w, ovl_h)) {
+         uint64_t t1 = perf_now_us();
+         drm->scanout_buf_next = ovl->buffer_res;
+         drm->hw_overlay_frames++;
+         if (!g_perf_win_start_us) g_perf_win_start_us = t0;
+         g_perf_commit_sum_us += (t1 - t0);
+         g_perf_frames++;
+         if (g_perf_frames >= 30) {
+            double dt_s = (double)(t1 - g_perf_win_start_us) / 1000000.0;
+            if (dt_s > 0.001) {
+               fprintf(stderr, "[silex-perf] %.1f FPS | gl+swap=%.2fms | lock+kms=%.2fms | hw_ovl=%llu (30 frames)\n",
+                       (double)g_perf_frames / dt_s,
+                       (double)g_perf_render_sum_us / (1000.0 * (double)g_perf_frames),
+                       (double)g_perf_commit_sum_us / (1000.0 * (double)g_perf_frames),
+                       (unsigned long long)drm->hw_overlay_frames);
+            }
+            g_perf_win_start_us = t1;
+            g_perf_render_sum_us = 0;
+            g_perf_commit_sum_us = 0;
+            g_perf_frames = 0;
+         }
          return;
       }
    }
@@ -247,29 +383,66 @@ drm_present_frame(struct silex_compositor *comp)
       silex_sw_render_frame(comp);
       uint32_t fb_id = drm->dumb_fb[drm->dumb_idx];
       drm->dumb_idx ^= 1;
-      drm_atomic_commit_fb(comp, fb_id);
+      drm_atomic_commit_fb(comp, fb_id, -1);
       drm->composed_frames++;
+      comp->chrome_dirty = false;
       return;
    }
 
    /* Path 3: GLES 3.0 Hardware Composition on GBM */
+   uint64_t t0 = perf_now_us();
    silex_gl_render_frame(comp);
+   uint64_t t1 = perf_now_us();
    struct gbm_bo *bo = gbm_surface_lock_front_buffer(drm->gbm_surf);
    if (!bo) {
       fprintf(stderr, "[silex-drm] gbm_surface_lock_front_buffer failed\n");
       return;
    }
+   int fence_fd = comp->gl.last_fence_fd;
+   comp->gl.last_fence_fd = -1;
    uint32_t fb_id = drm_fb_from_gbm_bo(drm->fd, bo);
-   if (!fb_id || !drm_atomic_commit_fb(comp, fb_id)) {
+   if (!fb_id || !drm_atomic_commit_fb(comp, fb_id, fence_fd)) {
+      if (!fb_id && fence_fd >= 0) close(fence_fd);
       gbm_surface_release_buffer(drm->gbm_surf, bo);
       return;
    }
+   uint64_t t2 = perf_now_us();
    drm->next_bo = bo;
    drm->composed_frames++;
+   comp->chrome_dirty = false;
+
+   if (!g_perf_win_start_us) g_perf_win_start_us = t0;
+   g_perf_render_sum_us += (t1 - t0);
+   g_perf_commit_sum_us += (t2 - t1);
+   g_perf_frames++;
+   if (g_perf_frames >= 30) {
+      double dt_s = (double)(t2 - g_perf_win_start_us) / 1000000.0;
+      if (dt_s > 0.001) {
+         fprintf(stderr, "[silex-perf] %.1f FPS | gl+swap=%.2fms | lock+kms=%.2fms (30 frames)\n",
+                 (double)g_perf_frames / dt_s,
+                 (double)g_perf_render_sum_us / (1000.0 * (double)g_perf_frames),
+                 (double)g_perf_commit_sum_us / (1000.0 * (double)g_perf_frames));
+      }
+      g_perf_win_start_us = t2;
+      g_perf_render_sum_us = 0;
+      g_perf_commit_sum_us = 0;
+      g_perf_frames = 0;
+   }
 }
 
 void
 silex_drm_schedule_repaint(struct silex_compositor *comp)
+{
+   if (!comp->running)
+      return;
+   comp->chrome_dirty = true;
+   comp->output_dirty = true;
+   if (!comp->drm.page_flip_pending && comp->drm.powered_on)
+      drm_present_frame(comp);
+}
+
+void
+silex_drm_schedule_client_repaint(struct silex_compositor *comp)
 {
    if (!comp->running)
       return;
@@ -326,36 +499,55 @@ silex_drm_set_power(struct silex_compositor *comp, bool on)
    if (drm->powered_on == on)
       return true;
 
-   drmModeAtomicReq *req = drmModeAtomicAlloc();
-   if (!req)
-      return false;
-
    if (!on) {
-      /* Lock-before-sleep security red line: engage L5 lock BEFORE turning display OFF */
+      /* True hardware panel power-off via DRM Atomic KMS CRTC ACTIVE=0 (100% pitch black!) */
       silex_lock_engage(comp);
-      drmModeAtomicAddProperty(req, drm->conn_id, drm->props.conn_crtc_id, 0);
-      drmModeAtomicAddProperty(req, drm->crtc_id, drm->props.crtc_active, 0);
-      drmModeAtomicAddProperty(req, drm->crtc_id, drm->props.crtc_mode_id, 0);
-      drmModeAtomicAddProperty(req, drm->plane_id, drm->props.plane_fb_id, 0);
-      drmModeAtomicAddProperty(req, drm->plane_id, drm->props.plane_crtc_id, 0);
-      int ret = drmModeAtomicCommit(drm->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
-      drmModeAtomicFree(req);
-      if (ret != 0) {
-         fprintf(stderr, "[silex-drm] power OFF commit failed: %s\n", strerror(errno));
-         return false;
+      comp->idle_dimmed = false;
+      comp->vol_hud_until_ms = 0;
+      comp->dragging_vol_hud = false;
+      comp->power_menu_active = false;
+      comp->l3_mode = SILEX_L3_NONE;
+      comp->overview_active = false;
+      comp->anim.active = false;
+      silex_shell_set_backlight_raw(comp, 0);
+      silex_shell_set_bl_power(comp, 4);
+
+      drmModeAtomicReq *req = drmModeAtomicAlloc();
+      if (req) {
+         drmModeAtomicAddProperty(req, drm->conn_id, drm->props.conn_crtc_id, 0);
+         drmModeAtomicAddProperty(req, drm->crtc_id, drm->props.crtc_active, 0);
+         drmModeAtomicAddProperty(req, drm->crtc_id, drm->props.crtc_mode_id, 0);
+         drmModeAtomicAddProperty(req, drm->plane_id, drm->props.plane_fb_id, 0);
+         drmModeAtomicAddProperty(req, drm->plane_id, drm->props.plane_crtc_id, 0);
+         if (drm->ovl_plane_id) {
+            drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_fb_id, 0);
+            drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_crtc_id, 0);
+         }
+         int ret = drmModeAtomicCommit(drm->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
+         drmModeAtomicFree(req);
+         if (ret != 0)
+            fprintf(stderr, "[silex-drm] power OFF commit failed: %s\n", strerror(errno));
       }
+      drm->ovl_active = false;
       drm->powered_on = false;
       drm->page_flip_pending = false;
-      fprintf(stderr, "[silex-drm] Display powered OFF (ACTIVE=0)\n");
+      comp->output_dirty = false;
+      if (comp->idle_timer)
+         wl_event_source_timer_update(comp->idle_timer, 0);
+      fprintf(stderr, "[silex-drm] Display powered OFF (CRTC ACTIVE=0)\n");
       return true;
    }
 
-   drmModeAtomicFree(req);
+   /* Wake: full CRTC ACTIVE=1 modeset + restore bl_power=0 & backlight */
    drm->powered_on = true;
    drm->modeset_needed = true;
+   comp->idle_dimmed = false;
    comp->output_dirty = true;
+   silex_shell_set_bl_power(comp, 0);
+   silex_shell_set_brightness(comp, comp->telemetry.brightness_pct);
+   silex_shell_note_activity(comp);
    drm_present_frame(comp);
-   fprintf(stderr, "[silex-drm] Display powered ON (ACTIVE=1)\n");
+   fprintf(stderr, "[silex-drm] Display powered ON (CRTC ACTIVE=1)\n");
    return true;
 }
 
@@ -463,18 +655,19 @@ silex_drm_init(struct silex_compositor *comp, const char *card_path, bool sw_mod
    drmModeFreeConnector(conn);
    drmModeFreeResources(res);
 
-   /* Pick Primary Plane for this CRTC */
+   /* Pick Primary Plane + first Hardware Overlay Plane (MTK disp_ovl0) for this CRTC */
    drmModePlaneRes *pres = drmModeGetPlaneResources(drm->fd);
    if (!pres)
       return false;
    for (uint32_t i = 0; i < pres->count_planes; i++) {
       drmModePlane *p = drmModeGetPlane(drm->fd, pres->planes[i]);
       if (!p) continue;
-      if ((p->possible_crtcs & (1u << crtc_idx)) &&
-          get_prop_val(drm->fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "type") == DRM_PLANE_TYPE_PRIMARY) {
-         drm->plane_id = p->plane_id;
-         drmModeFreePlane(p);
-         break;
+      if (p->possible_crtcs & (1u << crtc_idx)) {
+         uint64_t ptype = get_prop_val(drm->fd, p->plane_id, DRM_MODE_OBJECT_PLANE, "type");
+         if (ptype == DRM_PLANE_TYPE_PRIMARY && !drm->plane_id)
+            drm->plane_id = p->plane_id;
+         else if (ptype == DRM_PLANE_TYPE_OVERLAY && !drm->ovl_plane_id)
+            drm->ovl_plane_id = p->plane_id;
       }
       drmModeFreePlane(p);
    }
@@ -499,6 +692,20 @@ silex_drm_init(struct silex_compositor *comp, const char *card_path, bool sw_mod
    drm->props.plane_crtc_y = find_prop_id(drm->fd, drm->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_Y");
    drm->props.plane_crtc_w = find_prop_id(drm->fd, drm->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W");
    drm->props.plane_crtc_h = find_prop_id(drm->fd, drm->plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H");
+   drm->props.plane_in_fence_fd = find_prop_id(drm->fd, drm->plane_id, DRM_MODE_OBJECT_PLANE, "IN_FENCE_FD");
+   if (drm->ovl_plane_id) {
+      drm->props.ovl_fb_id   = find_prop_id(drm->fd, drm->ovl_plane_id, DRM_MODE_OBJECT_PLANE, "FB_ID");
+      drm->props.ovl_crtc_id = find_prop_id(drm->fd, drm->ovl_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_ID");
+      drm->props.ovl_src_x   = find_prop_id(drm->fd, drm->ovl_plane_id, DRM_MODE_OBJECT_PLANE, "SRC_X");
+      drm->props.ovl_src_y   = find_prop_id(drm->fd, drm->ovl_plane_id, DRM_MODE_OBJECT_PLANE, "SRC_Y");
+      drm->props.ovl_src_w   = find_prop_id(drm->fd, drm->ovl_plane_id, DRM_MODE_OBJECT_PLANE, "SRC_W");
+      drm->props.ovl_src_h   = find_prop_id(drm->fd, drm->ovl_plane_id, DRM_MODE_OBJECT_PLANE, "SRC_H");
+      drm->props.ovl_crtc_x  = find_prop_id(drm->fd, drm->ovl_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_X");
+      drm->props.ovl_crtc_y  = find_prop_id(drm->fd, drm->ovl_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_Y");
+      drm->props.ovl_crtc_w  = find_prop_id(drm->fd, drm->ovl_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_W");
+      drm->props.ovl_crtc_h  = find_prop_id(drm->fd, drm->ovl_plane_id, DRM_MODE_OBJECT_PLANE, "CRTC_H");
+      fprintf(stderr, "[silex-drm] MTK disp_ovl0 HW Overlay plane=%u ready!\n", drm->ovl_plane_id);
+   }
 
    if (drmModeCreatePropertyBlob(drm->fd, &drm->mode, sizeof(drm->mode), &drm->mode_blob_id) != 0)
       return false;
@@ -507,8 +714,8 @@ silex_drm_init(struct silex_compositor *comp, const char *card_path, bool sw_mod
    comp->transform.phys_h = drm->mode.vdisplay;
    comp->transform.scale  = 2;
    comp->transform.rotation = 0;
-   comp->safe_area.top_px = 36 * comp->transform.scale;    /* 72px: clears Redmi 9A top waterdrop notch */
-   comp->safe_area.bottom_px = 40 * comp->transform.scale; /* 80px: restored comfortable L4 nav bar */
+   comp->safe_area.top_px = 31 * comp->transform.scale;    /* 62px: matches Redmi 9A waterdrop notch height */
+   comp->safe_area.bottom_px = 22 * comp->transform.scale; /* 44px: compact half-height L4 nav bar */
    comp->safe_area.kbd_px = 250 * comp->transform.scale;   /* 500px: L2 iOS-scale keyboard */
 
    if (sw_mode) {

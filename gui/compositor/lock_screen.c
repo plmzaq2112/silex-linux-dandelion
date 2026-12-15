@@ -116,6 +116,14 @@ silex_lock_touch_down(struct silex_compositor *comp, double x, double y)
    uint32_t H = comp->transform.phys_h;
 
    if (!lk->pin_mode) {
+      /* Tap on Lock Screen Notification pill opens Notification Center directly! */
+      if (comp->notif_count > 0 &&
+          x >= (double)W * 0.5 - 170.0 && x <= (double)W * 0.5 + 170.0 &&
+          y >= 710.0 && y <= 776.0) {
+         comp->l3_mode = SILEX_L3_NOTIF;
+         silex_drm_schedule_repaint(comp);
+         return;
+      }
       lk->swiping = true;
       lk->swipe_start_y = y;
       lk->swipe_offset = 0.0f;

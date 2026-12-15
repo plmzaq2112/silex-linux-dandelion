@@ -728,7 +728,7 @@ silex_drm_init(struct silex_compositor *comp, const char *card_path, bool sw_mod
    comp->transform.phys_h = drm->mode.vdisplay;
    comp->transform.scale  = 2;
    comp->transform.rotation = 0;
-   comp->safe_area.top_px = 31 * comp->transform.scale;    /* 62px: matches Redmi 9A waterdrop notch height */
+   comp->safe_area.top_px = 28 * comp->transform.scale;    /* 56px: flush with Redmi 9A waterdrop notch bottom */
    comp->safe_area.bottom_px = 22 * comp->transform.scale; /* 44px: compact half-height L4 nav bar */
    comp->safe_area.kbd_px = 250 * comp->transform.scale;   /* 500px: L2 iOS-scale keyboard */
 

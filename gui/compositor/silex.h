@@ -209,14 +209,21 @@ struct silex_gl {
    GLuint font_tex;
    GLuint clock_font_tex;
    GLuint icon_tex;
-   GLuint text_vbo[3];
-   GLuint clock_vbo[3];
-   GLuint icon_vbo[3];
+   GLuint text_vbo[16];
+   GLuint clock_vbo[16];
+   GLuint icon_vbo[16];
 
    /* Single-pass Batched SDF rounded-rect + border shader (PowerVR Rogue FP16) */
    GLuint prog_sdf;
-   GLuint sdf_vbo[3];
+   GLuint sdf_vbo[16];
    uint32_t vbo_ring_idx;
+
+   /* Dedicated lightweight vertical capsule slider shader (0..100% SDF-clipped fill) */
+   GLuint prog_slider;
+   GLint u_sl_rect;
+   GLint u_sl_size_rad_fill;
+   GLint u_sl_bg;
+   GLint u_sl_fg;
 
    GLuint quad_vbo;
 };
@@ -403,6 +410,11 @@ struct silex_compositor {
    /* Lock/unlock smooth transition (0.0=unlocked, 1.0=locked) */
    float lock_alpha;
    float lock_vel;
+
+   /* Control Center per-button smooth state transition & spring tap bounce */
+   float cc_btn_anim[20];
+   uint32_t cc_btn_pop_ms[20];
+   bool cc_anim_inited;
 
    /* Material You (M3) Dynamic Theme & Predictive Back Indicator */
    int theme_idx;

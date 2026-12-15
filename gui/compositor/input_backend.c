@@ -251,6 +251,7 @@ static void
 handle_navbar_release(struct silex_compositor *comp, int key, uint32_t held_ms)
 {
    uint32_t now = silex_now_msec();
+   comp->power_menu_active = false;
    if (key == 0) {
       /* Left [Overview]: short=toggle overview, double-tap=quick switch, long=kill L1 */
       if (held_ms >= 600) {
@@ -349,33 +350,8 @@ handle_touch_down(struct silex_compositor *comp, struct libinput_event_touch *te
    sl->y = sl->start_y = y;
    sl->start_ms = now;
 
-   /* Power Menu sits on absolute top (even above Lock Screen!) */
-   if (comp->power_menu_active) {
-      silex_shell_ui_touch_down(comp, x, y);
-      return;
-   }
-
-   /* Touch-draggable Floating Volume HUD (works on top of everything!) */
-   if (silex_shell_vol_hud_hit(comp, x, y)) {
-      comp->dragging_vol_hud = true;
-      silex_shell_vol_hud_drag(comp, y);
-      return;
-   }
-
-   if (comp->is_locked) {
-      /* Locked: forward to external L5 surface if present, else built-in L5 lock screen */
-      struct silex_surface *s = silex_shell_surface_at(comp, x, y);
-      if (s && s->layer == SILEX_LAYER_L5_LOCK) {
-         sl->target = s;
-         send_touch_down_to_surface(comp, s, now, id, x, y);
-      } else {
-         silex_lock_touch_down(comp, x, y);
-      }
-      return;
-   }
-
-   /* 1. Bottom L4 Nav Bar (always reachable escape hatch!) */
-   if (y >= (double)(H - comp->safe_area.bottom_px)) {
+   /* 1. Bottom L4 Nav Bar (ABSOLUTE HIGHEST PRIORITY when unlocked — works over everything!) */
+   if (!comp->is_locked && y >= (double)(H - comp->safe_area.bottom_px)) {
       sl->gesture = SILEX_GEST_NAVBAR;
       sl->navbar_key = (int)(x * 3.0 / (double)W);
       if (sl->navbar_key < 0) sl->navbar_key = 0;
@@ -385,9 +361,47 @@ handle_touch_down(struct silex_compositor *comp, struct libinput_event_touch *te
       return;
    }
 
-   /* 2. Top Status Bar dual pull-down hotzone (left 40% / right 60%) */
-   if (y < (double)comp->safe_area.top_px) {
+   /* Power Menu sits above all content/overlays */
+   if (comp->power_menu_active) {
+      silex_shell_ui_touch_down(comp, x, y);
+      return;
+   }
+
+   /* Touch-draggable Floating Volume HUD */
+   if (silex_shell_vol_hud_hit(comp, x, y)) {
+      comp->dragging_vol_hud = true;
+      silex_shell_vol_hud_drag(comp, y);
+      return;
+   }
+
+   /* Top Status Bar dual pull-down hotzone (works even on Lock Screen! left 40% / right 60%) */
+   if (y < (double)comp->safe_area.top_px + 12.0) {
       sl->gesture = (x < (double)W * 0.40) ? SILEX_GEST_TOP_LEFT : SILEX_GEST_TOP_RIGHT;
+      return;
+   }
+
+   if (comp->is_locked) {
+      if (comp->l3_mode != SILEX_L3_NONE) {
+         double edge_px = 20.0 * (double)comp->transform.scale;
+         if (x < edge_px) {
+            sl->gesture = SILEX_GEST_EDGE_LEFT;
+            return;
+         }
+         if (x > (double)W - edge_px) {
+            sl->gesture = SILEX_GEST_EDGE_RIGHT;
+            return;
+         }
+         silex_shell_ui_touch_down(comp, x, y);
+         return;
+      }
+      /* Locked: forward to external L5 surface if present, else built-in L5 lock screen */
+      struct silex_surface *s = silex_shell_surface_at(comp, x, y);
+      if (s && s->layer == SILEX_LAYER_L5_LOCK) {
+         sl->target = s;
+         send_touch_down_to_surface(comp, s, now, id, x, y);
+      } else {
+         silex_lock_touch_down(comp, x, y);
+      }
       return;
    }
 
@@ -505,14 +519,17 @@ handle_touch_motion(struct silex_compositor *comp, struct libinput_event_touch *
       return;
    }
 
-   if (comp->is_locked && !sl->target) {
-      silex_lock_touch_motion(comp, x, y);
+   if (sl->gesture == SILEX_GEST_NAVBAR)
       return;
-   }
 
    if (comp->dragging_brightness || comp->dragging_volume ||
        comp->l3_mode != SILEX_L3_NONE || comp->overview_active) {
       silex_shell_ui_touch_motion(comp, x, y);
+      return;
+   }
+
+   if (comp->is_locked && !sl->target) {
+      silex_lock_touch_motion(comp, x, y);
       return;
    }
 
@@ -529,22 +546,24 @@ handle_touch_up(struct silex_compositor *comp, struct libinput_event_touch *tev)
    if (!sl)
       return;
 
-   if (comp->power_menu_active) {
-      silex_shell_ui_touch_up(comp, sl->x, sl->y);
-   } else if (comp->dragging_vol_hud) {
-      comp->dragging_vol_hud = false;
-   } else if (comp->is_locked && !sl->target) {
-      silex_lock_touch_up(comp, sl->x, sl->y);
-   } else if (sl->gesture == SILEX_GEST_NAVBAR) {
+   if (sl->gesture == SILEX_GEST_NAVBAR) {
       comp->input.pressed_nav_key = -1;
       if (!sl->gesture_fired) {
          uint32_t held = (now >= sl->start_ms) ? (now - sl->start_ms) : 0;
          handle_navbar_release(comp, sl->navbar_key, held);
       }
       silex_drm_schedule_repaint(comp);
+   } else if (comp->power_menu_active) {
+      silex_shell_ui_touch_up(comp, sl->x, sl->y);
+   } else if (comp->dragging_vol_hud) {
+      comp->dragging_vol_hud = false;
+   } else if (sl->gesture == SILEX_GEST_TOP_LEFT || sl->gesture == SILEX_GEST_TOP_RIGHT) {
+      /* Release of top pull-down gesture: do not pass through to lock screen or L3 */
    } else if (comp->dragging_brightness || comp->dragging_volume ||
               comp->l3_mode != SILEX_L3_NONE || comp->overview_active) {
       silex_shell_ui_touch_up(comp, sl->x, sl->y);
+   } else if (comp->is_locked && !sl->target) {
+      silex_lock_touch_up(comp, sl->x, sl->y);
    } else if (sl->target) {
       send_touch_up_to_surface(comp, sl->target, now, id);
    }

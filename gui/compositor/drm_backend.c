@@ -501,25 +501,22 @@ silex_drm_set_power(struct silex_compositor *comp, bool on)
       return true;
 
    if (!on) {
-      /* Stop any new repaints FIRST so silex_lock_engage() cannot queue a page flip
-       * right before our synchronous CRTC ACTIVE=0 modeset (which caused -EBUSY!) */
-      drm->powered_on = false;
-      comp->anim.active = false;
-      comp->output_dirty = false;
+      /* True pitch-black incell sleep + DT2W:
+       * 1. Lock & clear UI overlays, flip 1 pure-black frame (disables HW overlay plane too).
+       * 2. Cut backlight_gpio=0 + MIPI 0x51=0x00 via brightness=0 + bl_power=4 (100% pitch black!).
+       * 3. Keep CRTC/panel bias powered so FT8006S incell touch stays alive for instant DT2W! */
+      silex_lock_engage(comp);
       comp->idle_dimmed = false;
       comp->vol_hud_until_ms = 0;
       comp->dragging_vol_hud = false;
       comp->power_menu_active = false;
       comp->l3_mode = SILEX_L3_NONE;
       comp->overview_active = false;
+      comp->anim.active = false;
       if (comp->idle_timer)
          wl_event_source_timer_update(comp->idle_timer, 0);
 
-      silex_lock_engage(comp);
-      silex_shell_set_backlight_raw(comp, 0);
-      silex_shell_set_bl_power(comp, 4);
-
-      /* Drain any in-flight non-blocking page flip so CRTC ACTIVE=0 never hits -EBUSY */
+      /* Drain any in-flight flip before presenting our pure-black sleep frame */
       for (int tries = 0; drm->page_flip_pending && tries < 4; tries++) {
          struct pollfd pfd = { .fd = drm->fd, .events = POLLIN };
          if (poll(&pfd, 1, 40) > 0 && (pfd.revents & POLLIN)) {
@@ -531,42 +528,40 @@ silex_drm_set_power(struct silex_compositor *comp, bool on)
          }
       }
 
-      int ret = -1;
-      for (int attempt = 0; attempt < 3; attempt++) {
-         drmModeAtomicReq *req = drmModeAtomicAlloc();
-         if (!req) break;
-         drmModeAtomicAddProperty(req, drm->conn_id, drm->props.conn_crtc_id, 0);
-         drmModeAtomicAddProperty(req, drm->crtc_id, drm->props.crtc_active, 0);
-         drmModeAtomicAddProperty(req, drm->crtc_id, drm->props.crtc_mode_id, 0);
-         drmModeAtomicAddProperty(req, drm->plane_id, drm->props.plane_fb_id, 0);
-         drmModeAtomicAddProperty(req, drm->plane_id, drm->props.plane_crtc_id, 0);
-         if (drm->ovl_plane_id) {
-            drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_fb_id, 0);
-            drmModeAtomicAddProperty(req, drm->ovl_plane_id, drm->props.ovl_crtc_id, 0);
+      drm->powered_on = false;
+      if (!drm->page_flip_pending) {
+         /* Render & flip 1 pure-black frame on primary plane (atomically disables HW overlay plane) */
+         silex_gl_render_frame(comp);
+         struct gbm_bo *bo = gbm_surface_lock_front_buffer(drm->gbm_surf);
+         if (bo) {
+            int fence_fd = comp->gl.last_fence_fd;
+            comp->gl.last_fence_fd = -1;
+            uint32_t fb_id = drm_fb_from_gbm_bo(drm->fd, bo);
+            if (fb_id && drm_atomic_commit_fb(comp, fb_id, fence_fd))
+               drm->next_bo = bo;
+            else {
+               if (!fb_id && fence_fd >= 0) close(fence_fd);
+               gbm_surface_release_buffer(drm->gbm_surf, bo);
+            }
          }
-         ret = drmModeAtomicCommit(drm->fd, req, DRM_MODE_ATOMIC_ALLOW_MODESET, NULL);
-         drmModeAtomicFree(req);
-         if (ret == 0) break;
-         usleep(20000);
       }
-      if (ret != 0)
-         fprintf(stderr, "[silex-drm] power OFF commit failed: %s\n", strerror(errno));
-      drm->ovl_active = false;
-      drm->page_flip_pending = false;
-      fprintf(stderr, "[silex-drm] Display powered OFF (CRTC ACTIVE=0, ret=%d)\n", ret);
+      comp->output_dirty = false;
+      silex_shell_set_backlight_raw(comp, 0);
+      silex_shell_set_bl_power(comp, 4);
+      fprintf(stderr, "[silex-drm] Display powered OFF (black frame + backlight_gpio=0, DT2W armed)\n");
       return true;
    }
 
-   /* Wake: full CRTC ACTIVE=1 modeset + restore bl_power=0 & backlight */
+   /* Instant wake (<10ms!): restore bl_power=0 + backlight_gpio=1 & repaint lock screen */
    drm->powered_on = true;
-   drm->modeset_needed = true;
    comp->idle_dimmed = false;
+   comp->chrome_dirty = true;
    comp->output_dirty = true;
    silex_shell_set_bl_power(comp, 0);
    silex_shell_set_brightness(comp, comp->telemetry.brightness_pct);
    silex_shell_note_activity(comp);
-   drm_present_frame(comp);
-   fprintf(stderr, "[silex-drm] Display powered ON (CRTC ACTIVE=1)\n");
+   silex_drm_schedule_repaint(comp);
+   fprintf(stderr, "[silex-drm] Display powered ON (instant DT2W wake)\n");
    return true;
 }
 

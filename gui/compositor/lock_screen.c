@@ -1,11 +1,33 @@
 #define _GNU_SOURCE
 #include <ctype.h>
+#include <dlfcn.h>
 #include <linux/input-event-codes.h>
+#include <shadow.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "silex.h"
+
+typedef char *(*crypt_fn_t)(const char *phrase, const char *setting);
+
+static bool
+verify_shadow_pin(const char *user, const char *pin)
+{
+   static crypt_fn_t fn_crypt = NULL;
+   if (!fn_crypt) {
+      void *h = dlopen("libcrypt.so.1", RTLD_LAZY);
+      if (!h) h = dlopen("libcrypt.so.2", RTLD_LAZY);
+      if (h) fn_crypt = (crypt_fn_t)dlsym(h, "crypt");
+   }
+   if (!fn_crypt)
+      return false;
+   struct spwd *sp = getspnam(user);
+   if (!sp || !sp->sp_pwdp || sp->sp_pwdp[0] == '\0')
+      return false;
+   char *hashed = fn_crypt(pin, sp->sp_pwdp);
+   return (hashed != NULL && strcmp(hashed, sp->sp_pwdp) == 0);
+}
 
 void
 silex_lock_init(struct silex_compositor *comp)
@@ -13,23 +35,14 @@ silex_lock_init(struct silex_compositor *comp)
    struct silex_lock *lk = &comp->lock;
    memset(lk, 0, sizeof(*lk));
    lk->pressed_key = -1;
-   snprintf(lk->expected_pin, sizeof(lk->expected_pin), "%s", "1234");
+   lk->pin_target_len = 6;
 
-   const char *env_pin = getenv("SILEX_PIN");
-   if (env_pin && strlen(env_pin) >= 4 && strlen(env_pin) < sizeof(lk->expected_pin)) {
-      snprintf(lk->expected_pin, sizeof(lk->expected_pin), "%s", env_pin);
-   } else {
-      FILE *f = fopen("/etc/silex-pin", "r");
-      if (f) {
-         char buf[16] = { 0 };
-         if (fgets(buf, sizeof(buf), f)) {
-            char *nl = strpbrk(buf, "\r\n ");
-            if (nl) *nl = '\0';
-            if (strlen(buf) >= 4)
-               snprintf(lk->expected_pin, sizeof(lk->expected_pin), "%s", buf);
-         }
-         fclose(f);
-      }
+   FILE *f = fopen("/etc/silex-pin-len", "r");
+   if (f) {
+      int n = 0;
+      if (fscanf(f, "%d", &n) == 1 && n >= 4 && n <= 8)
+         lk->pin_target_len = n;
+      fclose(f);
    }
 }
 
@@ -72,7 +85,7 @@ lock_try_digit(struct silex_compositor *comp, char digit)
    }
    lk->lockout_until_ms = 0;
 
-   int target_len = (int)strlen(lk->expected_pin);
+   int target_len = (lk->pin_target_len >= 4 && lk->pin_target_len <= 8) ? lk->pin_target_len : 6;
    if (lk->pin_len < target_len && lk->pin_len < (int)sizeof(lk->pin_buf) - 1) {
       lk->dot_pop_ms[lk->pin_len] = now;
       lk->pin_buf[lk->pin_len++] = digit;
@@ -80,7 +93,7 @@ lock_try_digit(struct silex_compositor *comp, char digit)
    }
 
    if (lk->pin_len == target_len) {
-      if (strcmp(lk->pin_buf, lk->expected_pin) == 0) {
+      if (verify_shadow_pin("dandelion", lk->pin_buf)) {
          /* Unlock with smooth spring fade-out animation (keep pin_mode=true during fade so PIN keypad fades out cleanly without flashing clock!) */
          lk->fail_count = 0;
          lk->pin_len = 0;

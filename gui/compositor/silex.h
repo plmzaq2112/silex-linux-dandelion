@@ -116,6 +116,10 @@ struct silex_surface {
    /* xdg-shell role */
    struct wl_resource *xdg_surface_res;
    struct wl_resource *xdg_toplevel_res;
+   struct wl_resource *xdg_popup_res;
+   struct silex_surface *parent_toplevel;
+   struct silex_surface *popup_parent;
+   bool is_popup;
    bool xdg_configured;
    uint32_t configured_w, configured_h;
 
@@ -272,9 +276,9 @@ struct silex_telemetry {
 
 struct silex_lock {
    bool pin_mode;          /* false = clock/swipe view, true = PIN keypad */
-   char pin_buf[8];
+   char pin_buf[12];
    int pin_len;
-   char expected_pin[16];
+   int pin_target_len;     /* number of PIN digits (default 6, verified via /etc/shadow) */
    int fail_count;
    uint32_t lockout_until_ms;
    uint32_t error_flash_ms;

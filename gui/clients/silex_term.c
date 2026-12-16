@@ -3,8 +3,10 @@
 #include <GLES3/gl3.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <poll.h>
 #include <pty.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -304,6 +306,18 @@ tab_spawn(struct term_tab *t, int cols, int rows, int idx)
    if (pid < 0)
       return false;
    if (pid == 0) {
+      /* Drop from root to normal user dandelion so root stays locked behind su/sudo! */
+      if (getuid() == 0) {
+         struct passwd *pw = getpwnam("dandelion");
+         if (pw) {
+            (void)initgroups(pw->pw_name, pw->pw_gid);
+            if (setgid(pw->pw_gid) == 0 && setuid(pw->pw_uid) == 0) {
+               setenv("HOME", pw->pw_dir, 1);
+               setenv("USER", pw->pw_name, 1);
+               setenv("LOGNAME", pw->pw_name, 1);
+            }
+         }
+      }
       setenv("TERM", "xterm-256color", 1);
       setenv("COLORTERM", "truecolor", 1);
       setenv("LANG", "C.UTF-8", 1);

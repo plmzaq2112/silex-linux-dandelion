@@ -166,16 +166,28 @@ silex_input_cancel_surface_touches(struct silex_compositor *comp, struct silex_s
       send_touch_cancel_to_client(comp, wl_resource_get_client(surf->res));
 }
 
+static double
+surface_touch_scale(const struct silex_compositor *comp, const struct silex_surface *surf)
+{
+   if (surf->layer != SILEX_LAYER_L1_APP || comp->transform.phys_w == 0)
+      return 1.0;
+   uint32_t ref_w = 360U;
+   if (surf->is_popup && surf->popup_parent && surf->popup_parent->configured_w > 0)
+      ref_w = surf->popup_parent->configured_w;
+   else if (!surf->is_popup && surf->configured_w > 0)
+      ref_w = surf->configured_w;
+   return (double)ref_w / (double)comp->transform.phys_w;
+}
+
 static void
 send_touch_down_to_surface(struct silex_compositor *comp, struct silex_surface *surf,
                            uint32_t time_ms, int32_t slot_id, double px, double py)
 {
    if (!surf) return;
    struct wl_client *c = wl_resource_get_client(surf->res);
-   double div = (surf->layer == SILEX_LAYER_L1_APP && comp->transform.scale > 1)
-                ? (double)comp->transform.scale : 1.0;
-   wl_fixed_t sx = wl_fixed_from_double((px - (double)surf->x) / div);
-   wl_fixed_t sy = wl_fixed_from_double((py - (double)surf->y) / div);
+   double sc = surface_touch_scale(comp, surf);
+   wl_fixed_t sx = wl_fixed_from_double((px - (double)surf->x) * sc);
+   wl_fixed_t sy = wl_fixed_from_double((py - (double)surf->y) * sc);
    struct silex_client_res *tr;
    wl_list_for_each(tr, &comp->input.touches, link) {
       if (wl_resource_get_client(tr->res) == c) {
@@ -191,10 +203,9 @@ send_touch_motion_to_surface(struct silex_compositor *comp, struct silex_surface
 {
    if (!surf) return;
    struct wl_client *c = wl_resource_get_client(surf->res);
-   double div = (surf->layer == SILEX_LAYER_L1_APP && comp->transform.scale > 1)
-                ? (double)comp->transform.scale : 1.0;
-   wl_fixed_t sx = wl_fixed_from_double((px - (double)surf->x) / div);
-   wl_fixed_t sy = wl_fixed_from_double((py - (double)surf->y) / div);
+   double sc = surface_touch_scale(comp, surf);
+   wl_fixed_t sx = wl_fixed_from_double((px - (double)surf->x) * sc);
+   wl_fixed_t sy = wl_fixed_from_double((py - (double)surf->y) * sc);
    struct silex_client_res *tr;
    wl_list_for_each(tr, &comp->input.touches, link) {
       if (wl_resource_get_client(tr->res) == c) {
@@ -429,8 +440,8 @@ handle_touch_down(struct silex_compositor *comp, struct libinput_event_touch *te
    struct silex_surface *s = silex_shell_surface_at(comp, x, y);
    if (s) {
       sl->target = s;
-      /* Focus L0/L1 on tap (never steal keyboard focus when tapping L2 keyboard!) */
-      if (s->layer == SILEX_LAYER_L0_TERMINAL || s->layer == SILEX_LAYER_L1_APP)
+      /* Focus L0/L1 on tap (never steal keyboard focus for L2 keyboard or overwrite active_l1 with xdg_popup!) */
+      if (s->layer == SILEX_LAYER_L0_TERMINAL || (s->layer == SILEX_LAYER_L1_APP && !s->is_popup))
          silex_shell_set_focus(comp, s);
       send_touch_down_to_surface(comp, s, now, id, x, y);
    }

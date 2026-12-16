@@ -1,10 +1,12 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-server-protocol.h>
@@ -436,8 +438,9 @@ surface_commit(struct wl_client *client, struct wl_resource *res)
    }
    s->pending_damage = false;
 
-   /* Auto-jump to newly mapped L1 apps + send wl_surface.enter(output) for 2x HiDPI */
-   if (!was_mapped && s->mapped && s->layer == SILEX_LAYER_L1_APP && !comp->is_locked) {
+   /* Auto-jump to newly mapped L1 toplevel apps ONLY (ignore xdg_popup, cursor & DnD icon surfaces!) */
+   if (!was_mapped && s->mapped && s->xdg_toplevel_res && !s->is_popup &&
+       s->layer == SILEX_LAYER_L1_APP && !comp->is_locked) {
       struct wl_client *sc = wl_resource_get_client(s->res);
       struct silex_client_res *or;
       wl_list_for_each(or, &comp->outputs, link) {
@@ -497,16 +500,27 @@ surface_resource_destroy(struct wl_resource *res)
    silex_input_cancel_surface_touches(s->comp, s);
    if (s->comp->focused_surface == s) s->comp->focused_surface = NULL;
    if (s->comp->l0_surface == s) s->comp->l0_surface = NULL;
+   struct silex_surface *other;
+   wl_list_for_each(other, &s->comp->surfaces, link) {
+      if (other->parent_toplevel == s) other->parent_toplevel = NULL;
+      if (other->popup_parent == s) other->popup_parent = NULL;
+   }
    if (s->comp->prev_l1 == s) s->comp->prev_l1 = NULL;
    if (s->comp->active_l1 == s) {
-      s->comp->active_l1 = s->comp->prev_l1;
-      s->comp->prev_l1 = NULL;
+      struct silex_surface *next = (s->parent_toplevel && s->parent_toplevel->mapped)
+                                   ? s->parent_toplevel : s->comp->prev_l1;
+      s->comp->active_l1 = next;
+      if (next == s->comp->prev_l1) s->comp->prev_l1 = NULL;
       if (s->comp->running)
          silex_shell_set_focus(s->comp, s->comp->active_l1 ? s->comp->active_l1 : s->comp->l0_surface);
    }
    if (s->comp->l2_surface == s) {
       s->comp->l2_surface = NULL;
       s->comp->kbd_visible = false;
+   }
+   if (s->xdg_popup_res) {
+      wl_resource_set_user_data(s->xdg_popup_res, NULL);
+      s->xdg_popup_res = NULL;
    }
    if (s->xdg_toplevel_res) {
       wl_resource_set_user_data(s->xdg_toplevel_res, NULL);
@@ -628,9 +642,18 @@ xdg_toplevel_set_app_id(struct wl_client *c, struct wl_resource *r, const char *
    silex_shell_relayout(s->comp);
 }
 
+static void
+xdg_toplevel_set_parent(struct wl_client *c, struct wl_resource *r, struct wl_resource *parent_res)
+{
+   (void)c;
+   struct silex_surface *s = wl_resource_get_user_data(r);
+   if (!s) return;
+   s->parent_toplevel = parent_res ? wl_resource_get_user_data(parent_res) : NULL;
+}
+
 static const struct xdg_toplevel_interface xdg_toplevel_impl = {
    .destroy = xdg_toplevel_destroy,
-   .set_parent = xdg_toplevel_noop_res,
+   .set_parent = xdg_toplevel_set_parent,
    .set_title = xdg_toplevel_set_title,
    .set_app_id = xdg_toplevel_set_app_id,
    .show_window_menu = xdg_toplevel_noop_menu,
@@ -657,35 +680,78 @@ static void xdg_surface_ack(struct wl_client *c, struct wl_resource *r, uint32_t
 static void xdg_surface_geom(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y, int32_t w, int32_t h) { (void)c;(void)r;(void)x;(void)y;(void)w;(void)h; }
 
 static void
+send_surface_enter_outputs(struct silex_compositor *comp, struct silex_surface *s)
+{
+   if (!comp || !s || !s->res) return;
+   struct wl_client *c = wl_resource_get_client(s->res);
+   struct silex_client_res *or;
+   wl_list_for_each(or, &comp->outputs, link) {
+      if (wl_resource_get_client(or->res) == c)
+         wl_surface_send_enter(s->res, or->res);
+   }
+}
+
+static void
 xdg_surface_get_toplevel(struct wl_client *client, struct wl_resource *res, uint32_t id)
 {
    struct silex_surface *s = wl_resource_get_user_data(res);
    s->xdg_toplevel_res = wl_resource_create(client, &xdg_toplevel_interface, wl_resource_get_version(res), id);
    wl_resource_set_implementation(s->xdg_toplevel_res, &xdg_toplevel_impl, s, xdg_toplevel_res_destroy);
+   send_surface_enter_outputs(s->comp, s);
 }
 
+struct silex_xdg_pos {
+   int32_t w, h;
+   int32_t anchor_x, anchor_y, anchor_w, anchor_h;
+   uint32_t anchor, gravity;
+   int32_t off_x, off_y;
+};
+
 static void xdg_pos_destroy(struct wl_client *c, struct wl_resource *r) { (void)c; wl_resource_destroy(r); }
-static void xdg_pos_i2(struct wl_client *c, struct wl_resource *r, int32_t a, int32_t b) { (void)c;(void)r;(void)a;(void)b; }
-static void xdg_pos_i4(struct wl_client *c, struct wl_resource *r, int32_t a, int32_t b, int32_t d, int32_t e) { (void)c;(void)r;(void)a;(void)b;(void)d;(void)e; }
+static void xdg_pos_res_destroy(struct wl_resource *r) { free(wl_resource_get_user_data(r)); }
+static void xdg_pos_set_size(struct wl_client *c, struct wl_resource *r, int32_t w, int32_t h) {
+   (void)c; struct silex_xdg_pos *p = wl_resource_get_user_data(r); if (p) { p->w = w; p->h = h; }
+}
+static void xdg_pos_set_anchor_rect(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y, int32_t w, int32_t h) {
+   (void)c; struct silex_xdg_pos *p = wl_resource_get_user_data(r); if (p) { p->anchor_x = x; p->anchor_y = y; p->anchor_w = w; p->anchor_h = h; }
+}
+static void xdg_pos_set_anchor(struct wl_client *c, struct wl_resource *r, uint32_t a) {
+   (void)c; struct silex_xdg_pos *p = wl_resource_get_user_data(r); if (p) p->anchor = a;
+}
+static void xdg_pos_set_gravity(struct wl_client *c, struct wl_resource *r, uint32_t g) {
+   (void)c; struct silex_xdg_pos *p = wl_resource_get_user_data(r); if (p) p->gravity = g;
+}
+static void xdg_pos_set_offset(struct wl_client *c, struct wl_resource *r, int32_t x, int32_t y) {
+   (void)c; struct silex_xdg_pos *p = wl_resource_get_user_data(r); if (p) { p->off_x = x; p->off_y = y; }
+}
 static void xdg_pos_u1(struct wl_client *c, struct wl_resource *r, uint32_t a) { (void)c;(void)r;(void)a; }
+static void xdg_pos_i2(struct wl_client *c, struct wl_resource *r, int32_t a, int32_t b) { (void)c;(void)r;(void)a;(void)b; }
 static void xdg_pos_0(struct wl_client *c, struct wl_resource *r) { (void)c;(void)r; }
 
 static const struct xdg_positioner_interface xdg_positioner_impl = {
    .destroy = xdg_pos_destroy,
-   .set_size = xdg_pos_i2,
-   .set_anchor_rect = xdg_pos_i4,
-   .set_anchor = xdg_pos_u1,
-   .set_gravity = xdg_pos_u1,
+   .set_size = xdg_pos_set_size,
+   .set_anchor_rect = xdg_pos_set_anchor_rect,
+   .set_anchor = xdg_pos_set_anchor,
+   .set_gravity = xdg_pos_set_gravity,
    .set_constraint_adjustment = xdg_pos_u1,
-   .set_offset = xdg_pos_i2,
+   .set_offset = xdg_pos_set_offset,
    .set_reactive = xdg_pos_0,
    .set_parent_size = xdg_pos_i2,
    .set_parent_configure = xdg_pos_u1,
 };
 
 static void xdg_popup_destroy(struct wl_client *c, struct wl_resource *r) { (void)c; wl_resource_destroy(r); }
+static void xdg_popup_res_destroy(struct wl_resource *r) {
+   struct silex_surface *s = wl_resource_get_user_data(r);
+   if (s) { s->xdg_popup_res = NULL; s->is_popup = false; s->popup_parent = NULL; }
+}
 static void xdg_popup_grab(struct wl_client *c, struct wl_resource *r, struct wl_resource *s, uint32_t ser) { (void)c;(void)r;(void)s;(void)ser; }
-static void xdg_popup_repos(struct wl_client *c, struct wl_resource *r, struct wl_resource *p, uint32_t tok) { (void)c;(void)r;(void)p;(void)tok; }
+static void xdg_popup_repos(struct wl_client *c, struct wl_resource *r, struct wl_resource *p, uint32_t tok) {
+   (void)c; (void)p;
+   if (wl_resource_get_version(r) >= 3)
+      xdg_popup_send_repositioned(r, tok);
+}
 
 static const struct xdg_popup_interface xdg_popup_impl = {
    .destroy = xdg_popup_destroy,
@@ -695,11 +761,45 @@ static const struct xdg_popup_interface xdg_popup_impl = {
 
 static void
 xdg_surface_get_popup(struct wl_client *client, struct wl_resource *res, uint32_t id,
-                      struct wl_resource *parent, struct wl_resource *pos)
+                      struct wl_resource *parent, struct wl_resource *pos_res)
 {
-   (void)parent; (void)pos;
-   struct wl_resource *pr = wl_resource_create(client, &xdg_popup_interface, wl_resource_get_version(res), id);
-   wl_resource_set_implementation(pr, &xdg_popup_impl, NULL, NULL);
+   struct silex_surface *s = wl_resource_get_user_data(res);
+   struct silex_surface *ps = parent ? wl_resource_get_user_data(parent) : NULL;
+   struct silex_xdg_pos *pos = pos_res ? wl_resource_get_user_data(pos_res) : NULL;
+
+   s->is_popup = true;
+   s->popup_parent = ps ? ps : s->comp->active_l1;
+   s->layer = SILEX_LAYER_L1_APP;
+   s->xdg_popup_res = wl_resource_create(client, &xdg_popup_interface, wl_resource_get_version(res), id);
+   wl_resource_set_implementation(s->xdg_popup_res, &xdg_popup_impl, s, xdg_popup_res_destroy);
+   send_surface_enter_outputs(s->comp, s);
+
+   int32_t max_w = (s->popup_parent && s->popup_parent->configured_w > 0)
+                   ? (int32_t)s->popup_parent->configured_w : 360;
+   int32_t avail_phys_h = (int32_t)(s->comp->transform.phys_h - s->comp->safe_area.top_px - s->comp->safe_area.bottom_px);
+   int32_t max_h = (avail_phys_h * max_w) / (int32_t)s->comp->transform.phys_w;
+   int32_t pw = (pos && pos->w > 0) ? pos->w : 220;
+   int32_t ph = (pos && pos->h > 0) ? pos->h : 240;
+   if (pw > max_w - 16) pw = max_w - 16;
+   if (ph > max_h - 16) ph = max_h - 16;
+
+   int32_t lx = pos ? (pos->anchor_x + pos->off_x) : 16;
+   int32_t ly = pos ? (pos->anchor_y + pos->anchor_h + pos->off_y) : 48;
+   if (lx + pw > max_w - 8) lx = max_w - pw - 8;
+   if (lx < 8) lx = 8;
+   if (ly + ph > max_h - 8) ly = max_h - ph - 8;
+   if (ly < 8) ly = 8;
+
+   int32_t base_x = s->popup_parent ? s->popup_parent->x : 0;
+   int32_t base_y = s->popup_parent ? s->popup_parent->y : (int32_t)s->comp->safe_area.top_px;
+   s->x = base_x + (lx * (int32_t)s->comp->transform.phys_w) / max_w;
+   s->y = base_y + (ly * (int32_t)s->comp->transform.phys_w) / max_w;
+   s->configured_w = (uint32_t)pw;
+   s->configured_h = (uint32_t)ph;
+   s->xdg_configured = true;
+
+   xdg_popup_send_configure(s->xdg_popup_res, lx, ly, pw, ph);
+   xdg_surface_send_configure(res, ++s->comp->serial);
 }
 
 static const struct xdg_surface_interface xdg_surface_impl = {
@@ -722,8 +822,9 @@ static void xdg_wm_pong(struct wl_client *c, struct wl_resource *r, uint32_t ser
 static void
 xdg_wm_create_pos(struct wl_client *c, struct wl_resource *r, uint32_t id)
 {
+   struct silex_xdg_pos *pos = calloc(1, sizeof(*pos));
    struct wl_resource *pr = wl_resource_create(c, &xdg_positioner_interface, wl_resource_get_version(r), id);
-   wl_resource_set_implementation(pr, &xdg_positioner_impl, NULL, NULL);
+   wl_resource_set_implementation(pr, &xdg_positioner_impl, pos, xdg_pos_res_destroy);
 }
 
 static void
@@ -885,17 +986,19 @@ silex_shell_relayout(struct silex_compositor *comp)
    uint32_t avail_h = (H > top + bot + kbd) ? (H - top - bot - kbd) : 200;
 
    struct silex_surface *s;
-   uint32_t sc = comp->transform.scale ? comp->transform.scale : 2;
    wl_list_for_each(s, &comp->surfaces, link) {
       if (s->layer == SILEX_LAYER_L0_TERMINAL) {
          s->x = 0;
          s->y = (int32_t)top;
          send_toplevel_configure(comp, s, W, avail_h, s == comp->focused_surface);
-      } else if (s->layer == SILEX_LAYER_L1_APP) {
-         /* All Ubuntu L1 apps receive exact 360dp logical size for native mobile responsive UI! */
+      } else if (s->layer == SILEX_LAYER_L1_APP && !s->is_popup) {
+         /* Default 360dp crisp Android-sized mobile layout; widen only Settings (461px min) to 464px! */
+         bool is_settings = (strstr(s->app_id, "Settings") != NULL || strstr(s->app_id, "control-center") != NULL);
+         uint32_t lw = is_settings ? 464U : 360U;
+         uint32_t lh = (avail_h * lw) / W;
          s->x = 0;
          s->y = (int32_t)top;
-         send_toplevel_configure(comp, s, W / sc, avail_h / sc, s == comp->focused_surface);
+         send_toplevel_configure(comp, s, lw, lh, s == comp->focused_surface);
       } else if (s->layer == SILEX_LAYER_L2_KEYBOARD) {
          s->x = 0;
          s->y = (int32_t)(H - bot - comp->safe_area.kbd_px);
@@ -966,9 +1069,21 @@ silex_shell_set_focus(struct silex_compositor *comp, struct silex_surface *surf)
 void
 silex_shell_close_surface(struct silex_surface *surf)
 {
-   if (!surf || surf->layer == SILEX_LAYER_L0_TERMINAL || !surf->xdg_toplevel_res)
+   if (!surf || surf->layer == SILEX_LAYER_L0_TERMINAL || surf->layer == SILEX_LAYER_L2_KEYBOARD)
       return;
-   xdg_toplevel_send_close(surf->xdg_toplevel_res);
+   struct wl_client *client = surf->res ? wl_resource_get_client(surf->res) : NULL;
+   if (surf->xdg_toplevel_res)
+      xdg_toplevel_send_close(surf->xdg_toplevel_res);
+   if (client) {
+      pid_t pid = 0;
+      wl_client_get_credentials(client, &pid, NULL, NULL);
+      if (pid > 1 && pid != getpid()) {
+         fprintf(stderr, "[silex-shell] Overview [X] -> SIGKILL pid=%d (%s)\n",
+                 (int)pid, surf->app_id[0] ? surf->app_id : "app");
+         kill(pid, SIGKILL);
+      }
+      wl_client_destroy(client);
+   }
 }
 
 void
@@ -1127,8 +1242,28 @@ silex_shell_surface_at(struct silex_compositor *comp, double px, double py)
       uint32_t slot_h = (comp->transform.phys_h > comp->safe_area.top_px + comp->safe_area.bottom_px + kbd_h)
                         ? (comp->transform.phys_h - comp->safe_area.top_px - comp->safe_area.bottom_px - kbd_h) : 200;
       struct silex_surface *s;
+      /* Check mapped xdg_popups above active L1 first (hamburger menus & popovers!) */
+      if (layer == SILEX_LAYER_L1_APP && comp->active_l1) {
+         uint32_t ref_w = comp->active_l1->configured_w ? comp->active_l1->configured_w : 360U;
+         wl_list_for_each(s, &comp->surfaces, link) {
+            if (!s->mapped || !s->is_popup || s->popup_parent != comp->active_l1)
+               continue;
+            uint32_t bsc = (s->buffer_scale > 0) ? (uint32_t)s->buffer_scale : 1;
+            uint32_t pw = (s->width * comp->transform.phys_w) / (ref_w * bsc);
+            uint32_t ph = (s->height * comp->transform.phys_w) / (ref_w * bsc);
+            if (px >= (double)s->x && px < (double)(s->x + (int32_t)pw) &&
+                py >= (double)s->y && py < (double)(s->y + (int32_t)ph)) {
+               return s;
+            }
+         }
+         /* Tap outside open popup -> dismiss popup cleanly */
+         wl_list_for_each(s, &comp->surfaces, link) {
+            if (s->mapped && s->is_popup && s->popup_parent == comp->active_l1 && s->xdg_popup_res)
+               xdg_popup_send_popup_done(s->xdg_popup_res);
+         }
+      }
       wl_list_for_each(s, &comp->surfaces, link) {
-         if (!s->mapped || s->layer != (enum silex_layer)layer)
+         if (!s->mapped || s->is_popup || !s->xdg_toplevel_res || s->layer != (enum silex_layer)layer)
             continue;
          if (layer == SILEX_LAYER_L1_APP && s != comp->active_l1)
             continue;
@@ -1184,6 +1319,14 @@ silex_wayland_init(struct silex_compositor *comp)
    if (!comp->socket_name) {
       fprintf(stderr, "[silex-wl] wl_display_add_socket_auto failed\n");
       return false;
+   }
+   /* Allow non-root GUI apps (e.g. Nautilus as uid=1000) to connect to wayland-0 */
+   const char *rdir = getenv("XDG_RUNTIME_DIR");
+   if (rdir) {
+      chmod(rdir, 0755);
+      char spath[256];
+      snprintf(spath, sizeof(spath), "%s/%s", rdir, comp->socket_name);
+      chmod(spath, 0777);
    }
    fprintf(stderr, "[silex-wl] Wayland server listening on %s\n", comp->socket_name);
    return true;

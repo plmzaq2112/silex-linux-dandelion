@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,11 +92,16 @@ silex_shell_poll_telemetry(struct silex_compositor *comp)
       if (t->backlight_path[0] && t->brightness_max > 0) {
          int cur = 0;
          if (read_int_file(t->backlight_path, &cur) && cur > 0) {
-            float norm = (float)cur / (float)t->brightness_max;
-            int pct = (int)(powf(norm, 1.0f / 2.2f) * 100.0f + 0.5f);
-            if (pct < 5) pct = 5;
-            if (pct > 100) pct = 100;
-            t->brightness_pct = pct;
+            int min_hw = (t->brightness_max >= 512) ? 64 : 4;
+            if (cur <= min_hw) {
+               t->brightness_pct = 15;
+            } else {
+               float norm = (float)(cur - min_hw) / (float)(t->brightness_max - min_hw);
+               int pct = 15 + (int)(powf(norm, 1.0f / 1.55f) * 85.0f + 0.5f);
+               if (pct < 15) pct = 15;
+               if (pct > 100) pct = 100;
+               t->brightness_pct = pct;
+            }
          } else {
             t->brightness_pct = 70;
          }
@@ -307,11 +313,13 @@ pct_to_hw_backlight(const struct silex_telemetry *t, int pct)
    if (pct <= 0) return 0;
    if (pct > 100) pct = 100;
    int mx = (t->brightness_max > 0) ? t->brightness_max : 2047;
-   /* Exact ft8006s hardware floor (0x40 = 64) + smooth perceptual curve so 1..100% ALL visibly respond! */
-   float norm = (float)(pct - 1) / 99.0f;
-   if (norm < 0.0f) norm = 0.0f;
-   float curved = powf(norm, 1.55f);
    int min_hw = (mx >= 512) ? 64 : 4;
+   /* 1..15%: lock HW backlight at rock-solid flicker-free floor (64); GPU DC-like dimmer handles 1..15%! */
+   if (pct <= 15)
+      return min_hw;
+   /* 15..100%: smooth perceptual curve across full hardware range 64..2047 */
+   float norm = (float)(pct - 15) / 85.0f;
+   float curved = powf(norm, 1.55f);
    int val = min_hw + (int)(curved * (float)(mx - min_hw) + 0.5f);
    if (val > mx) val = mx;
    return val;
@@ -669,7 +677,7 @@ launch_dock_app(struct silex_compositor *comp, const struct silex_dock_app *app)
       setenv("CLUTTER_BACKEND", "wayland", 1);
       setenv("MOZ_ENABLE_WAYLAND", "1", 1);
       setenv("ELECTRON_OZONE_PLATFORM_HINT", "wayland", 1);
-      setenv("GSK_RENDERER", "gl", 1);
+      setenv("GSK_RENDERER", "cairo", 1);
       setenv("GDK_GL", "gles", 1);
       setenv("QT_OPENGL", "es2", 1);
       setenv("GDK_DISABLE", "vulkan", 1);
@@ -677,15 +685,29 @@ launch_dock_app(struct silex_compositor *comp, const struct silex_dock_app *app)
       setenv("ADW_DISABLE_PORTAL", "1", 1);
       setenv("LIBADWAITA_MOBILE", "1", 1);
       setenv("XDG_CURRENT_DESKTOP", "GNOME", 1);
+      setenv("GTK_THEME", "Adwaita:dark", 1);
+      setenv("ADW_DEBUG_COLOR_SCHEME", "prefer-dark", 1);
       setenv("QT_QUICK_CONTROLS_MOBILE", "1", 1);
       setenv("GDK_SCALE", "1", 1);
-      setenv("GDK_DPI_SCALE", "1.35", 1);
+      if (strstr(app->exec_cmd, "gnome-control-center"))
+         setenv("GDK_DPI_SCALE", "1.18", 1);
+      else
+         unsetenv("GDK_DPI_SCALE");
+      unsetenv("DBUS_SESSION_BUS_ADDRESS");
       setenv("QT_SCALE_FACTOR", "1", 1);
-      if (access("/run/user/0/bus", F_OK) == 0)
-         setenv("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/0/bus", 1);
       setenv("SDL_HINT_TOUCH_MOUSE_EVENTS", "1", 1);
       setenv("LIBGL_DRIVERS_PATH", "/opt/silex-gpu/pvr-gles2", 1);
       setenv("LD_LIBRARY_PATH", "/opt/silex-gpu/pvr-gles2", 1);
+      /* Nautilus refuses to run as root (uid=0): drop to dandelion (uid=1000) cleanly! */
+      if (strstr(app->exec_cmd, "nautilus") && getuid() == 0) {
+         struct passwd *pw = getpwnam("dandelion");
+         if (pw) {
+            if (setgid(pw->pw_gid) == 0 && setuid(pw->pw_uid) == 0) {
+               setenv("HOME", pw->pw_dir, 1);
+               setenv("USER", pw->pw_name, 1);
+            }
+         }
+      }
       execl("/bin/sh", "sh", "-c", app->exec_cmd, (char *)NULL);
       _exit(127);
    }
@@ -1112,7 +1134,8 @@ silex_shell_ui_touch_down(struct silex_compositor *comp, double x, double y)
          cards[n++] = comp->l0_surface;
       struct silex_surface *s;
       wl_list_for_each(s, &comp->surfaces, link) {
-         if (s->mapped && s->layer == SILEX_LAYER_L1_APP && n < 16)
+         if (s->mapped && s->xdg_toplevel_res && !s->is_popup && !s->parent_toplevel &&
+             s->layer == SILEX_LAYER_L1_APP && n < 16)
             cards[n++] = s;
       }
       double pad = 28.0;

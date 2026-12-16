@@ -9,7 +9,7 @@ CFLAGS := -O2 -Wall -Wextra -Wno-unused-parameter -std=gnu11 \
           -Icompositor -Iclients -Icommon -I$(GEN_DIR) \
           $(shell $(PKGCFG) --cflags wayland-server libdrm gbm egl glesv2 libinput libudev xkbcommon)
 
-LDFLAGS := $(shell $(PKGCFG) --libs wayland-server libdrm gbm egl glesv2 libinput libudev xkbcommon) -lm -lpthread
+LDFLAGS := $(shell $(PKGCFG) --libs wayland-server libdrm gbm egl glesv2 libinput libudev xkbcommon) -lm -lpthread -ldl
 
 CLIENT_CFLAGS := -O2 -Wall -Wextra -Wno-unused-parameter -std=gnu11 \
                  -I$(GEN_DIR) -Iclients -Icommon \
@@ -35,7 +35,7 @@ COMP_SRCS := compositor/main.c \
 
 .PHONY: all clean
 
-all: build/silex-comp build/gles3-client build/silex-term build/silex-kbd
+all: build/silex-comp build/gles3-client build/silex-term build/silex-kbd build/silex-charger
 
 $(GEN_DIR):
 	mkdir -p $(GEN_DIR)
@@ -69,6 +69,9 @@ build/silex-term: $(PROTO_HDRS) clients/silex_term.c common/m3_theme.h clients/f
 
 build/silex-kbd: $(PROTO_HDRS) clients/silex_kbd.c common/m3_theme.h clients/font_ios_ui.h clients/icons_ios.h $(GEN_DIR)/xdg-shell-protocol.c | build
 	$(CC) $(CLIENT_CFLAGS) clients/silex_kbd.c $(GEN_DIR)/xdg-shell-protocol.c -o $@ $(CLIENT_LDFLAGS)
+
+build/silex-charger: clients/silex_charger.c clients/font_ios_ui.h clients/font_clock_hd.h | build
+	$(CC) -O2 -Wall -Wextra -Wno-unused-parameter -std=gnu11 -Iclients $(shell $(PKGCFG) --cflags libdrm) clients/silex_charger.c -o $@ $(shell $(PKGCFG) --libs libdrm) -lm
 
 clean:
 	rm -rf build $(GEN_DIR)

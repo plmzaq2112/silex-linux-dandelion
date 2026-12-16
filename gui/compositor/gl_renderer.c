@@ -554,8 +554,8 @@ draw_tex_rect_fx(struct silex_compositor *comp, GLuint tex, int32_t x, int32_t y
    glUseProgram(gl->prog_tex);
    glActiveTexture(GL_TEXTURE0);
    glBindTexture(GL_TEXTURE_2D, tex);
-   /* Use 1-tap GL_NEAREST for 1:1 pixel-aligned full-width surfaces (2x faster TPU on GE8320) */
-   GLint flt = (w == comp->transform.phys_w) ? GL_NEAREST : GL_LINEAR;
+   /* Use GL_LINEAR for scaled L1 apps (480 -> 720) and thumbnails; GL_NEAREST for 1:1 native buffers */
+   GLint flt = GL_LINEAR;
    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, flt);
    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, flt);
    glUniform1i(gl->u_tex_samp, 0);
@@ -774,7 +774,8 @@ draw_overview(struct silex_compositor *comp, float alpha)
       cards[n++] = comp->l0_surface;
    struct silex_surface *s;
    wl_list_for_each(s, &comp->surfaces, link) {
-      if (s->mapped && s->layer == SILEX_LAYER_L1_APP && n < 16)
+      if (s->mapped && s->xdg_toplevel_res && !s->is_popup && !s->parent_toplevel &&
+          s->layer == SILEX_LAYER_L1_APP && n < 16)
          cards[n++] = s;
    }
 
@@ -1610,7 +1611,7 @@ draw_lock_screen(struct silex_compositor *comp, float lock_a)
    draw_text(comp, ((float)W - pw_t) * 0.5f + shake_x * 0.5f, 200.0f - pin_lift, 36.0f, prompt, pc.r, pc.g, pc.b, lock_a);
 
    /* M3 PIN Dots with pop-in scale & wrong-PIN shake */
-   int target_len = (int)strlen(lk->expected_pin);
+   int target_len = (lk->pin_target_len >= 4 && lk->pin_target_len <= 8) ? lk->pin_target_len : 6;
    int32_t dot_sp = 56;
    int32_t start_x = (int32_t)W / 2 - (target_len * dot_sp) / 2 + 14;
    for (int i = 0; i < target_len; i++) {
@@ -1813,6 +1814,21 @@ silex_gl_render_frame(struct silex_compositor *comp)
             draw_tex_rect_fx(comp, tex, 0, (int32_t)comp->safe_area.top_px, W, slot_h,
                              fg_alpha, fg_alpha >= 0.999f, bg_dim, bg_blur);
          }
+         /* Render any mapped xdg_popup menus/popovers above the active L1 app! */
+         uint32_t ref_w = fg->configured_w ? fg->configured_w : 360U;
+         struct silex_surface *ps;
+         wl_list_for_each(ps, &comp->surfaces, link) {
+            if (!ps->mapped || !ps->is_popup || ps->popup_parent != fg)
+               continue;
+            GLuint ptex = ps->dmabuf ? ps->dmabuf->gl_tex : ps->shm_tex;
+            if (ptex && ps->width > 0 && ps->height > 0) {
+               uint32_t bsc = (ps->buffer_scale > 0) ? (uint32_t)ps->buffer_scale : 1;
+               uint32_t pw = (ps->width * W) / (ref_w * bsc);
+               uint32_t ph = (ps->height * W) / (ref_w * bsc);
+               draw_tex_rect_fx(comp, ptex, ps->x, ps->y, pw, ph,
+                                fg_alpha, false, bg_dim, bg_blur);
+            }
+         }
       }
 
       /* Draw L2 Keyboard sliding smoothly from bottom with its own background synced */
@@ -1867,15 +1883,26 @@ silex_gl_render_frame(struct silex_compositor *comp)
       flush_ui_batches(comp);
    }
 
-   /* Hardware-accelerated Eye Care Warm Color-Temperature Filter (4200K multiply, zero FBO overhead!) */
-   if (comp->telemetry.eye_care_on) {
+   /* Unified Single-Pass Hardware Multiply Filter:
+    * 1) Ultra-low-brightness DC-like Software Dimming (1..15%: HW locked at 64, GPU dims 0.36..1.00, 0 flicker!)
+    * 2) Eye Care Warm Color Temperature (4000K blue-light reduction) */
+   float dc_dim = 1.0f;
+   if (comp->telemetry.brightness_pct > 0 && comp->telemetry.brightness_pct < 15) {
+      float t = (float)(comp->telemetry.brightness_pct - 1) / 14.0f;
+      if (t < 0.0f) t = 0.0f;
+      dc_dim = 0.36f + 0.64f * t;
+   }
+   if (comp->telemetry.eye_care_on || dc_dim < 0.999f) {
+      float mr = dc_dim * (comp->telemetry.eye_care_on ? 1.00f : 1.0f);
+      float mg = dc_dim * (comp->telemetry.eye_care_on ? 0.84f : 1.0f);
+      float mb = dc_dim * (comp->telemetry.eye_care_on ? 0.62f : 1.0f);
       float ndc[4] = { -1.0f, -1.0f, 2.0f, 2.0f };
       glEnable(GL_BLEND);
       glBlendFunc(GL_DST_COLOR, GL_ZERO);
       bind_quad_vbo(gl);
       glUseProgram(gl->prog_solid);
       glUniform4fv(gl->u_solid_rect, 1, ndc);
-      glUniform4f(gl->u_solid_color, 1.00f, 0.86f, 0.66f, 1.0f);
+      glUniform4f(gl->u_solid_color, mr, mg, mb, 1.0f);
       glDrawArrays(GL_TRIANGLES, 0, 6);
    }
 

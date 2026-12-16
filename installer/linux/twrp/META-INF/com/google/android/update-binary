@@ -1,0 +1,184 @@
+#!/sbin/sh
+# Silex Linux (Redmi 9A / dandelion) TWRP pure-shell update-binary
+# GPT layout reference (preserved untouched):
+#   boot     -> mmcblk0p33 (64 MiB)
+#   super    -> mmcblk0p38 (4608 MiB / 4.5 GiB -> ext4)
+#   cache    -> mmcblk0p40 (432 MiB -> untouched for TWRP)
+#   userdata -> mmcblk0p41 (~51.8 GiB -> ext4)
+
+OUTFD="$2"
+ZIPFILE="$3"
+
+ui_print() {
+    echo "ui_print $*" >&"$OUTFD"
+    echo "ui_print" >&"$OUTFD"
+}
+
+abort() {
+    ui_print "ERROR: $*"
+    cleanup
+    exit 1
+}
+
+SUPER_MNT="/tmp/silex_super"
+USERDATA_MNT="/tmp/silex_userdata"
+
+cleanup() {
+    sync
+    umount "$SUPER_MNT" 2>/dev/null || true
+    umount "$USERDATA_MNT" 2>/dev/null || true
+    rmdir "$SUPER_MNT" "$USERDATA_MNT" 2>/dev/null || true
+}
+
+resolve_block() {
+    name="$1"
+    fallback="$2"
+    for p in "/dev/block/by-name/$name" "/dev/block/platform/bootdevice/by-name/$name" "$fallback"; do
+        if [ -b "$p" ]; then
+            readlink -f "$p" 2>/dev/null || echo "$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+zip_has() {
+    unzip -l "$ZIPFILE" "$1" >/dev/null 2>&1
+}
+
+release_super_dm() {
+    for mp in /system_root /system /vendor /product /odm /super; do
+        umount "$mp" 2>/dev/null || true
+    done
+    if command -v dmsetup >/dev/null 2>&1; then
+        dmsetup remove_all 2>/dev/null || true
+    fi
+}
+
+format_ext4() {
+    dev="$1"
+    label="$2"
+    if command -v mke2fs >/dev/null 2>&1; then
+        mke2fs -t ext4 -F -L "$label" "$dev" >/dev/null 2>&1 || abort "mke2fs failed on $dev"
+    elif command -v mkfs.ext4 >/dev/null 2>&1; then
+        mkfs.ext4 -F -L "$label" "$dev" >/dev/null 2>&1 || abort "mkfs.ext4 failed on $dev"
+    else
+        abort "no mke2fs/mkfs.ext4 found in TWRP"
+    fi
+}
+
+stream_from_zip() {
+    entry="$1"
+    dest="$2"
+    ui_print "  Writing $(basename "$dest")..."
+    unzip -p "$ZIPFILE" "$entry" > "${dest}.tmp" || abort "failed to extract $entry"
+    mv -f "${dest}.tmp" "$dest" || abort "failed to commit $dest"
+}
+
+ui_print "=========================================="
+ui_print "  Silex Linux Installer (Redmi 9A)"
+ui_print "=========================================="
+
+# Verify device codename when available in TWRP props
+DEV_PROP=$(getprop ro.product.device 2>/dev/null || true)
+if [ -n "$DEV_PROP" ]; then
+    case "$DEV_PROP" in
+        *dandelion*|*blossom*|*angelica*|*cattail*) ;;
+        *) ui_print "WARN: unexpected ro.product.device='$DEV_PROP' (expected dandelion)" ;;
+    esac
+fi
+
+BOOT_DEV=$(resolve_block "boot" "/dev/block/mmcblk0p33") || abort "boot partition not found"
+SUPER_DEV=$(resolve_block "super" "/dev/block/mmcblk0p38") || abort "super partition not found"
+USERDATA_DEV=$(resolve_block "userdata" "/dev/block/mmcblk0p41") || abort "userdata partition not found"
+
+ui_print "Partitions:"
+ui_print "  boot:     $BOOT_DEV"
+ui_print "  super:    $SUPER_DEV"
+ui_print "  userdata: $USERDATA_DEV"
+ui_print "  (cache & vendor firmware untouched)"
+
+# Mode 1: Factory reset (clear OverlayFS upper/work only)
+if zip_has "silex-factory-reset"; then
+    ui_print "Mode: Factory Reset (OverlayFS)"
+    umount /data 2>/dev/null || true
+    mkdir -p "$USERDATA_MNT"
+    mount -t ext4 "$USERDATA_DEV" "$USERDATA_MNT" || abort "mount userdata failed (is it ext4?)"
+    rm -rf "$USERDATA_MNT/overlay/upper" "$USERDATA_MNT/overlay/work"
+    mkdir -p "$USERDATA_MNT/overlay/upper" "$USERDATA_MNT/overlay/work"
+    ui_print "Factory reset complete. User OverlayFS cleared."
+    cleanup
+    exit 0
+fi
+
+# Mode 2: Install / Update boot & super squashfs images
+if zip_has "images/boot.img"; then
+    ui_print "Flashing boot.img -> $BOOT_DEV..."
+    unzip -p "$ZIPFILE" "images/boot.img" > /tmp/silex_boot.img || abort "extract boot.img failed"
+    dd if=/tmp/silex_boot.img of="$BOOT_DEV" bs=4096 conv=fsync >/dev/null 2>&1 || abort "flash boot.img failed"
+    rm -f /tmp/silex_boot.img
+fi
+
+HAS_SQSH=0
+for img in images/rootfs.sqsh images/modules.sqsh images/firmware.sqsh; do
+    zip_has "$img" && HAS_SQSH=1
+done
+
+if [ "$HAS_SQSH" = "1" ]; then
+    ui_print "Preparing super ($SUPER_DEV)..."
+    release_super_dm
+    mkdir -p "$SUPER_MNT"
+
+    NEED_FMT=0
+    zip_has "silex-format-super" && NEED_FMT=1
+    if [ "$NEED_FMT" = "0" ]; then
+        if ! mount -t ext4 "$SUPER_DEV" "$SUPER_MNT" 2>/dev/null; then
+            ui_print "  super is not ext4 (likely Android dynamic lp); formatting..."
+            NEED_FMT=1
+        fi
+    fi
+
+    if [ "$NEED_FMT" = "1" ]; then
+        umount "$SUPER_MNT" 2>/dev/null || true
+        ui_print "  Formatting super as ext4 (silex_super)..."
+        format_ext4 "$SUPER_DEV" "silex_super"
+        mount -t ext4 "$SUPER_DEV" "$SUPER_MNT" || abort "mount formatted super failed"
+    fi
+
+    zip_has "images/rootfs.sqsh" && stream_from_zip "images/rootfs.sqsh" "$SUPER_MNT/rootfs.sqsh"
+    zip_has "images/modules.sqsh" && stream_from_zip "images/modules.sqsh" "$SUPER_MNT/modules.sqsh"
+    zip_has "images/firmware.sqsh" && stream_from_zip "images/firmware.sqsh" "$SUPER_MNT/firmware.sqsh"
+
+    if [ ! -f "$SUPER_MNT/swapfile" ]; then
+        ui_print "  Creating 2 GiB swapfile on super..."
+        if command -v fallocate >/dev/null 2>&1 && fallocate -l 2147483648 "$SUPER_MNT/swapfile" 2>/dev/null; then
+            :
+        else
+            dd if=/dev/zero of="$SUPER_MNT/swapfile" bs=1M count=2048 >/dev/null 2>&1 || abort "swapfile creation failed"
+        fi
+        chmod 0600 "$SUPER_MNT/swapfile"
+        mkswap "$SUPER_MNT/swapfile" >/dev/null 2>&1 || abort "mkswap failed"
+    fi
+fi
+
+# Ensure userdata is usable ext4 with overlay directories
+if zip_has "silex-init-userdata" || zip_has "silex-format-super"; then
+    ui_print "Checking userdata ($USERDATA_DEV)..."
+    umount /data 2>/dev/null || true
+    umount /sdcard 2>/dev/null || true
+    mkdir -p "$USERDATA_MNT"
+    if ! mount -t ext4 "$USERDATA_DEV" "$USERDATA_MNT" 2>/dev/null; then
+        if zip_has "silex-format-userdata"; then
+            ui_print "  Formatting userdata as ext4 (silex_data)..."
+            format_ext4 "$USERDATA_DEV" "silex_data"
+            mount -t ext4 "$USERDATA_DEV" "$USERDATA_MNT" || abort "mount formatted userdata failed"
+        else
+            abort "userdata is not mountable ext4 (use silex-format-userdata flag or format Data in TWRP)"
+        fi
+    fi
+    mkdir -p "$USERDATA_MNT/overlay/upper" "$USERDATA_MNT/overlay/work"
+fi
+
+cleanup
+ui_print "Done! Reboot to Silex Linux."
+exit 0

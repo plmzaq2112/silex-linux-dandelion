@@ -20,3 +20,5 @@ __pycache__/
 /boot/initramfs/assets/apex.wav
 /gui/build/
 /gui/protocols/
+/dist/
+/logs/

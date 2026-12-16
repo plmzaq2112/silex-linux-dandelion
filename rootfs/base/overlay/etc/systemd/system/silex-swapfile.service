@@ -1,0 +1,15 @@
+[Unit]
+Description=Enable 2 GiB fallback swapfile on /mnt/super
+DefaultDependencies=no
+After=local-fs.target silex-zram.service
+Before=swap.target
+ConditionPathExists=/mnt/super/swapfile
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/sbin/swapon -p 10 /mnt/super/swapfile
+ExecStop=/sbin/swapoff /mnt/super/swapfile
+
+[Install]
+WantedBy=swap.target

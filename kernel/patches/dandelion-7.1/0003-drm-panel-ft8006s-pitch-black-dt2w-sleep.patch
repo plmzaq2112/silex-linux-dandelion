@@ -1,0 +1,121 @@
+From faa145b9403ba252ea746f57bdc7918afbe5f230 Mon Sep 17 00:00:00 2001
+From: plmzaq2112 <plmzaq2112@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 18:09:46 +0800
+Subject: [PATCH] drm/panel: ft8006s: allow backlight=0/bl_power!=0 to cut
+ backlight_gpio for pitch-black DT2W sleep
+
+---
+ .../gpu/drm/panel/panel-fitipower-ft8006s.c   | 62 ++++++++++++++++++-
+ 1 file changed, 60 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-fitipower-ft8006s.c b/drivers/gpu/drm/panel/panel-fitipower-ft8006s.c
+index dc1279801..a88e79948 100644
+--- a/drivers/gpu/drm/panel/panel-fitipower-ft8006s.c
++++ b/drivers/gpu/drm/panel/panel-fitipower-ft8006s.c
+@@ -6,6 +6,7 @@
+  * ft8006s_vdo_hdp_boe_helitai (4.19 tree).
+  */
+ 
++#include <linux/backlight.h>
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/module.h>
+@@ -25,6 +26,8 @@ struct ft8006s {
+ 	struct gpio_desc *biasp_gpio;
+ 	struct gpio_desc *biasn_gpio;
+ 	struct gpio_desc *backlight_gpio;
++	struct backlight_device *bl;
++	unsigned int bl_applied;
+ 	bool prepared;
+ };
+ 
+@@ -99,8 +102,8 @@ static int ft8006s_init_sequence(struct ft8006s *ctx)
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	/* brightness: 0xff = max, CABC off */
+-	ret = ft8006s_write(ctx, 0x51, (const u8[]){0xff}, 1);
++	/* 11-bit brightness, full 2047 range */
++	ret = ft8006s_write(ctx, 0x51, (const u8[]){0xff, 0x06}, 2);
+ 	if (ret < 0)
+ 		return ret;
+ 
+@@ -151,6 +154,10 @@ static int ft8006s_prepare(struct drm_panel *panel)
+ 	}
+ 
+ 	ctx->prepared = true;
++	ctx->bl_applied = 0;
++
++	if (ctx->bl)
++		backlight_update_status(ctx->bl);
+ 
+ 	return 0;
+ }
+@@ -218,6 +225,45 @@ static int ft8006s_get_modes(struct drm_panel *panel, struct drm_connector *conn
+ 	return 1;
+ }
+ 
++static int ft8006s_bl_update_status(struct backlight_device *bl)
++{
++	struct ft8006s *ctx = bl_get_data(bl);
++	unsigned int val = backlight_get_brightness(bl);
++
++	if (!ctx->prepared)
++		return 0;
++
++	/* True pitch-black backlight OFF (keeps FT8006S incell touch alive for DT2W!) */
++	if (val == 0 || bl->props.power != 0) {
++		if (ctx->backlight_gpio)
++			gpiod_set_value_cansleep(ctx->backlight_gpio, 0);
++		if (ctx->bl_applied != 0) {
++			ctx->bl_applied = 0;
++			ft8006s_write(ctx, 0x51, (const u8[]){0x00, 0x00}, 2);
++		}
++		return 0;
++	}
++
++	/* keep a visible minimum when backlight is ON */
++	if (val < 0x40)
++		val = 0x40;
++
++	if (ctx->bl_applied == 0 && ctx->backlight_gpio)
++		gpiod_set_value_cansleep(ctx->backlight_gpio, 1);
++
++	if (val == ctx->bl_applied)
++		return 0;
++
++	ctx->bl_applied = val;
++	ft8006s_write(ctx, 0x51, (const u8[]){val >> 3, (val & 0x07) << 1}, 2);
++
++	return 0;
++}
++
++static const struct backlight_ops ft8006s_bl_ops = {
++	.update_status = ft8006s_bl_update_status,
++};
++
+ static const struct drm_panel_funcs ft8006s_panel_funcs = {
+ 	.prepare = ft8006s_prepare,
+ 	.enable = ft8006s_enable,
+@@ -264,6 +310,18 @@ static int ft8006s_probe(struct mipi_dsi_device *dsi)
+ 		ctx->backlight_gpio = NULL;
+ 	}
+ 
++	struct backlight_properties props = {
++		.type = BACKLIGHT_RAW,
++		.max_brightness = 0x7ff,
++		.brightness = 0x400,
++	};
++
++	ctx->bl = devm_backlight_device_register(dev, "panel-backlight",
++						 dev, ctx,
++						 &ft8006s_bl_ops, &props);
++	if (IS_ERR(ctx->bl))
++		return dev_err_probe(dev, PTR_ERR(ctx->bl), "backlight register\n");
++
+ 	dsi->lanes = 4;
+ 	dsi->format = MIPI_DSI_FMT_RGB888;
+ 	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_SYNC_PULSE |
+-- 
+2.53.0
+

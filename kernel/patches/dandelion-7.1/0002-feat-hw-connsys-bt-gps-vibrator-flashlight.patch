@@ -1,0 +1,658 @@
+From d828588c44c59ebe51b01d542b7e0ed209bff57a Mon Sep 17 00:00:00 2001
+From: plmzaq2112 <plmzaq2112@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 13:34:17 +0800
+Subject: [PATCH] feat(hw): add CONNSYS Bluetooth/GPS drivers and
+ vibrator/flashlight DTS
+
+- Add native Linux HCI Bluetooth driver (bt_mtk_stp) over WMT/STP with
+  HCI_QUIRK_BROKEN_ERR_DATA_REPORTING and LMP_SYNC_TRAIN quirk handling
+- Add CONNSYS GPS /dev/stpgps driver (gps_mtk_stp) and enable CFG_FUNC_GPS_SUPPORT
+- Add regulator-haptic (ldo-vibr 2.8V) and SY7803 gpio-leds (GPIO150/151)
+  nodes to mt6762g-xiaomi-dandelion.dts
+---
+ .../dts/mediatek/mt6762g-xiaomi-dandelion.dts |  23 ++
+ drivers/misc/mediatek/connectivity/Makefile   |   2 +
+ .../misc/mediatek/connectivity/bt/Makefile    |   4 +
+ .../mediatek/connectivity/bt/bt_mtk_stp.c     | 362 ++++++++++++++++++
+ .../common_main/core/include/wmt_func.h       |   2 +-
+ .../misc/mediatek/connectivity/gps/Makefile   |   1 +
+ .../mediatek/connectivity/gps/gps_mtk_stp.c   | 184 +++++++++
+ 7 files changed, 577 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/misc/mediatek/connectivity/bt/Makefile
+ create mode 100644 drivers/misc/mediatek/connectivity/bt/bt_mtk_stp.c
+ create mode 100644 drivers/misc/mediatek/connectivity/gps/Makefile
+ create mode 100644 drivers/misc/mediatek/connectivity/gps/gps_mtk_stp.c
+
+diff --git a/arch/arm64/boot/dts/mediatek/mt6762g-xiaomi-dandelion.dts b/arch/arm64/boot/dts/mediatek/mt6762g-xiaomi-dandelion.dts
+index b3c16332b..7a055267a 100644
+--- a/arch/arm64/boot/dts/mediatek/mt6762g-xiaomi-dandelion.dts
++++ b/arch/arm64/boot/dts/mediatek/mt6762g-xiaomi-dandelion.dts
+@@ -604,4 +604,27 @@ wifi: wifi@18000000 {
+ 		interrupts = <GIC_SPI 268 IRQ_TYPE_LEVEL_LOW>;
+ 		memory-region = <&wifi_reserve_memory>;
+ 	};
++
++	haptic {
++		compatible = "regulator-haptic";
++		haptic-supply = <&mt6357_vibr_reg>;
++		max-microvolt = <2800000>;
++		min-microvolt = <2800000>;
++	};
++
++	gpio-leds {
++		compatible = "gpio-leds";
++
++		torch {
++			label = "flashlight:torch";
++			gpios = <&pio 150 0>;
++			default-state = "off";
++		};
++
++		flash {
++			label = "flashlight:flash";
++			gpios = <&pio 151 0>;
++			default-state = "off";
++		};
++	};
+ };
+diff --git a/drivers/misc/mediatek/connectivity/Makefile b/drivers/misc/mediatek/connectivity/Makefile
+index d0676b11c..ce0c5f219 100644
+--- a/drivers/misc/mediatek/connectivity/Makefile
++++ b/drivers/misc/mediatek/connectivity/Makefile
+@@ -14,3 +14,5 @@ obj-m += common/ wlan/adaptor/ wlan/core/gen4m/
+ obj-m += connadp.o
+ connadp-y := common/connectivity_build_in_adapter.o common/wmt_build_in_adapter.o
+ ccflags-y += -I$(srctree)/drivers/misc/mediatek/include/mt-plat
++obj-y += bt/
++obj-y += gps/
+diff --git a/drivers/misc/mediatek/connectivity/bt/Makefile b/drivers/misc/mediatek/connectivity/bt/Makefile
+new file mode 100644
+index 000000000..d30252c1a
+--- /dev/null
++++ b/drivers/misc/mediatek/connectivity/bt/Makefile
+@@ -0,0 +1,4 @@
++ccflags-y += -I$(srctree)/drivers/misc/mediatek/connectivity/common/common_main/include
++ccflags-y += -I$(srctree)/drivers/misc/mediatek/connectivity/common/common_main/linux/include
++ccflags-y += -I$(srctree)/drivers/misc/mediatek/include/mt-plat
++obj-m += bt_mtk_stp.o
+diff --git a/drivers/misc/mediatek/connectivity/bt/bt_mtk_stp.c b/drivers/misc/mediatek/connectivity/bt/bt_mtk_stp.c
+new file mode 100644
+index 000000000..4051b6c5f
+--- /dev/null
++++ b/drivers/misc/mediatek/connectivity/bt/bt_mtk_stp.c
+@@ -0,0 +1,362 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Native Linux Bluetooth HCI driver for MediaTek MT6765 CONNSYS over WMT/STP
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/slab.h>
++#include <linux/mutex.h>
++#include <linux/workqueue.h>
++#include <linux/skbuff.h>
++#include <linux/delay.h>
++#include <net/bluetooth/bluetooth.h>
++#include <net/bluetooth/hci_core.h>
++
++/* Exported by wmt_drv.ko */
++#define WMTDRV_TYPE_BT       0
++#define BT_TASK_INDX         0
++#define MTK_WCN_BOOL_FALSE   0
++
++extern int mtk_wcn_wmt_func_on(int type);
++extern int mtk_wcn_wmt_func_off(int type);
++extern int mtk_wcn_stp_is_ready(void);
++extern void mtk_wcn_stp_set_bluez(int bluez_flag);
++extern int mtk_wcn_stp_register_event_cb(int type, void (*func)(void));
++extern int mtk_wcn_stp_send_data(const unsigned char *buffer, unsigned int length, unsigned char type);
++extern int mtk_wcn_stp_receive_data(unsigned char *buffer, unsigned int length, unsigned char type);
++extern int mtk_wcn_stp_is_rxqueue_empty(unsigned char type);
++
++#define BT_STP_RX_BUF_SIZE  2048
++#define BT_STP_TX_RETRIES   50
++
++struct bt_mtk_stp_dev {
++	struct hci_dev *hdev;
++	struct work_struct rx_work;
++	struct mutex tx_lock;
++	struct mutex rx_lock;
++	struct sk_buff *rx_skb;
++	u8 rx_pkt_type;
++	u32 rx_expect;
++	u32 rx_hdr_len;
++	bool rx_got_hdr;
++	bool opened;
++};
++
++static struct bt_mtk_stp_dev *g_bt_dev;
++
++static u32 h4_hdr_len(u8 pkt_type)
++{
++	switch (pkt_type) {
++	case HCI_EVENT_PKT:
++		return HCI_EVENT_HDR_SIZE;   /* 2 */
++	case HCI_ACLDATA_PKT:
++		return HCI_ACL_HDR_SIZE;     /* 4 */
++	case HCI_SCODATA_PKT:
++		return HCI_SCO_HDR_SIZE;     /* 3 */
++	case HCI_ISODATA_PKT:
++		return HCI_ISO_HDR_SIZE;     /* 4 */
++	default:
++		return 0;
++	}
++}
++
++static u32 h4_payload_len(u8 pkt_type, const u8 *hdr)
++{
++	switch (pkt_type) {
++	case HCI_EVENT_PKT:
++		return hdr[1];
++	case HCI_ACLDATA_PKT:
++		return le16_to_cpup((__le16 *)(hdr + 2));
++	case HCI_SCODATA_PKT:
++		return hdr[2];
++	case HCI_ISODATA_PKT:
++		return le16_to_cpup((__le16 *)(hdr + 2)) & 0x3fff;
++	default:
++		return 0;
++	}
++}
++
++static void bt_mtk_stp_feed_bytes(struct bt_mtk_stp_dev *bdev, const u8 *data, int len)
++{
++	int pos = 0;
++
++	while (pos < len) {
++		if (!bdev->rx_skb) {
++			u8 pkt_type = data[pos++];
++			u32 hlen = h4_hdr_len(pkt_type);
++
++			if (!hlen) {
++				bt_dev_warn(bdev->hdev, "unknown H4 pkt type 0x%02x, dropping", pkt_type);
++				bdev->hdev->stat.err_rx++;
++				continue;
++			}
++
++			bdev->rx_skb = bt_skb_alloc(HCI_MAX_FRAME_SIZE, GFP_KERNEL);
++			if (!bdev->rx_skb) {
++				bt_dev_err(bdev->hdev, "failed to alloc rx_skb");
++				bdev->hdev->stat.err_rx++;
++				return;
++			}
++			hci_skb_pkt_type(bdev->rx_skb) = pkt_type;
++			bdev->rx_pkt_type = pkt_type;
++			bdev->rx_hdr_len = hlen;
++			bdev->rx_expect = hlen;
++			bdev->rx_got_hdr = false;
++		}
++
++		{
++			u32 copy = min_t(u32, len - pos, bdev->rx_expect);
++
++			if (skb_tailroom(bdev->rx_skb) < copy) {
++				bt_dev_err(bdev->hdev, "rx_skb overflow (need %u)", copy);
++				kfree_skb(bdev->rx_skb);
++				bdev->rx_skb = NULL;
++				bdev->hdev->stat.err_rx++;
++				return;
++			}
++
++			skb_put_data(bdev->rx_skb, data + pos, copy);
++			pos += copy;
++			bdev->rx_expect -= copy;
++
++			if (bdev->rx_expect == 0) {
++				if (!bdev->rx_got_hdr) {
++					u32 plen = h4_payload_len(bdev->rx_pkt_type, bdev->rx_skb->data);
++
++					bdev->rx_got_hdr = true;
++					bdev->rx_expect = plen;
++				}
++				if (bdev->rx_expect == 0) {
++					struct sk_buff *skb = bdev->rx_skb;
++
++					bdev->rx_skb = NULL;
++					/* MT6765 CONNSYS advertises LMP_SYNC_TRAIN in ext features page 2
++					 * but returns Unknown Command (-EBADRQC) for HCI_OP_READ_SYNC_TRAIN_PARAMS. */
++					if (bdev->rx_pkt_type == HCI_EVENT_PKT && skb->len >= 16 &&
++					    skb->data[0] == HCI_EV_CMD_COMPLETE &&
++					    skb->data[3] == 0x04 && skb->data[4] == 0x10 &&
++					    skb->data[5] == 0x00 && skb->data[6] == 0x02) {
++						skb->data[8] &= ~LMP_SYNC_TRAIN;
++					}
++					bdev->hdev->stat.byte_rx += skb->len;
++					hci_recv_frame(bdev->hdev, skb);
++				}
++			}
++		}
++	}
++}
++
++static void bt_mtk_stp_rx_work(struct work_struct *work)
++{
++	struct bt_mtk_stp_dev *bdev = container_of(work, struct bt_mtk_stp_dev, rx_work);
++	u8 *buf;
++	int ret;
++
++	buf = kmalloc(BT_STP_RX_BUF_SIZE, GFP_KERNEL);
++	if (!buf)
++		return;
++
++	mutex_lock(&bdev->rx_lock);
++	while (bdev->opened && !mtk_wcn_stp_is_rxqueue_empty(BT_TASK_INDX)) {
++		ret = mtk_wcn_stp_receive_data(buf, BT_STP_RX_BUF_SIZE, BT_TASK_INDX);
++		if (ret > 0)
++			bt_mtk_stp_feed_bytes(bdev, buf, ret);
++		else
++			break;
++	}
++	mutex_unlock(&bdev->rx_lock);
++	kfree(buf);
++}
++
++static void bt_stp_event_cb(void)
++{
++	if (g_bt_dev && g_bt_dev->opened)
++		schedule_work(&g_bt_dev->rx_work);
++}
++
++static int bt_mtk_stp_open(struct hci_dev *hdev)
++{
++	struct bt_mtk_stp_dev *bdev = hci_get_drvdata(hdev);
++
++	if (bdev->opened)
++		return 0;
++
++	pr_info("bt_mtk_stp: turning on CONNSYS Bluetooth via WMT...\n");
++	if (mtk_wcn_wmt_func_on(WMTDRV_TYPE_BT) == MTK_WCN_BOOL_FALSE) {
++		bt_dev_err(hdev, "mtk_wcn_wmt_func_on(WMTDRV_TYPE_BT) failed");
++		return -EIO;
++	}
++
++	if (mtk_wcn_stp_is_ready() == MTK_WCN_BOOL_FALSE) {
++		bt_dev_err(hdev, "STP is not ready");
++		mtk_wcn_wmt_func_off(WMTDRV_TYPE_BT);
++		return -EIO;
++	}
++
++	mtk_wcn_stp_set_bluez(0);
++	bdev->opened = true;
++	mtk_wcn_stp_register_event_cb(BT_TASK_INDX, bt_stp_event_cb);
++
++	if (!mtk_wcn_stp_is_rxqueue_empty(BT_TASK_INDX))
++		schedule_work(&bdev->rx_work);
++
++	pr_info("bt_mtk_stp: CONNSYS Bluetooth ON and STP RX registered\n");
++	return 0;
++}
++
++static int bt_mtk_stp_close(struct hci_dev *hdev)
++{
++	struct bt_mtk_stp_dev *bdev = hci_get_drvdata(hdev);
++
++	if (!bdev->opened)
++		return 0;
++
++	bdev->opened = false;
++	mtk_wcn_stp_register_event_cb(BT_TASK_INDX, NULL);
++	cancel_work_sync(&bdev->rx_work);
++
++	mutex_lock(&bdev->rx_lock);
++	kfree_skb(bdev->rx_skb);
++	bdev->rx_skb = NULL;
++	mutex_unlock(&bdev->rx_lock);
++
++	mtk_wcn_wmt_func_off(WMTDRV_TYPE_BT);
++	pr_info("bt_mtk_stp: CONNSYS Bluetooth OFF\n");
++	return 0;
++}
++
++static int bt_mtk_stp_flush(struct hci_dev *hdev)
++{
++	return 0;
++}
++
++static int bt_mtk_stp_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
++{
++	struct bt_mtk_stp_dev *bdev = hci_get_drvdata(hdev);
++	u8 pkt_type = hci_skb_pkt_type(skb);
++	u8 *txbuf;
++	u32 total, sent = 0;
++	int retry = 0, ret = 0;
++
++	if (!bdev->opened) {
++		kfree_skb(skb);
++		return -ENODEV;
++	}
++
++	switch (pkt_type) {
++	case HCI_COMMAND_PKT:
++		hdev->stat.cmd_tx++;
++		break;
++	case HCI_ACLDATA_PKT:
++		hdev->stat.acl_tx++;
++		break;
++	case HCI_SCODATA_PKT:
++		hdev->stat.sco_tx++;
++		break;
++	default:
++		break;
++	}
++
++	total = skb->len + 1;
++	txbuf = kmalloc(total, GFP_KERNEL);
++	if (!txbuf) {
++		kfree_skb(skb);
++		return -ENOMEM;
++	}
++	txbuf[0] = pkt_type;
++	memcpy(txbuf + 1, skb->data, skb->len);
++
++	mutex_lock(&bdev->tx_lock);
++	while (sent < total) {
++		int n = mtk_wcn_stp_send_data(txbuf + sent, total - sent, BT_TASK_INDX);
++
++		if (n > 0) {
++			sent += n;
++			retry = 0;
++		} else {
++			if (++retry > BT_STP_TX_RETRIES) {
++				bt_dev_err(hdev, "STP send timeout (sent %u/%u)", sent, total);
++				ret = -EIO;
++				break;
++			}
++			usleep_range(1000, 2000);
++		}
++	}
++	mutex_unlock(&bdev->tx_lock);
++
++	if (!ret)
++		hdev->stat.byte_tx += total;
++	else
++		hdev->stat.err_tx++;
++
++	kfree(txbuf);
++	kfree_skb(skb);
++	return ret;
++}
++
++static int __init bt_mtk_stp_init(void)
++{
++	struct bt_mtk_stp_dev *bdev;
++	struct hci_dev *hdev;
++	int err;
++
++	bdev = kzalloc(sizeof(*bdev), GFP_KERNEL);
++	if (!bdev)
++		return -ENOMEM;
++
++	mutex_init(&bdev->tx_lock);
++	mutex_init(&bdev->rx_lock);
++	INIT_WORK(&bdev->rx_work, bt_mtk_stp_rx_work);
++
++	hdev = hci_alloc_dev();
++	if (!hdev) {
++		kfree(bdev);
++		return -ENOMEM;
++	}
++
++	bdev->hdev = hdev;
++	hdev->bus = HCI_UART;
++	hci_set_quirk(hdev, HCI_QUIRK_BROKEN_ERR_DATA_REPORTING);
++	hci_set_drvdata(hdev, bdev);
++
++	hdev->open = bt_mtk_stp_open;
++	hdev->close = bt_mtk_stp_close;
++	hdev->flush = bt_mtk_stp_flush;
++	hdev->send = bt_mtk_stp_send_frame;
++
++	g_bt_dev = bdev;
++
++	err = hci_register_dev(hdev);
++	if (err < 0) {
++		pr_err("bt_mtk_stp: hci_register_dev failed (%d)\n", err);
++		g_bt_dev = NULL;
++		hci_free_dev(hdev);
++		kfree(bdev);
++		return err;
++	}
++
++	pr_info("bt_mtk_stp: registered %s\n", hdev->name);
++	return 0;
++}
++
++static void __exit bt_mtk_stp_exit(void)
++{
++	struct bt_mtk_stp_dev *bdev = g_bt_dev;
++
++	if (!bdev)
++		return;
++
++	hci_unregister_dev(bdev->hdev);
++	bt_mtk_stp_close(bdev->hdev);
++	g_bt_dev = NULL;
++	hci_free_dev(bdev->hdev);
++	kfree(bdev);
++}
++
++module_init(bt_mtk_stp_init);
++module_exit(bt_mtk_stp_exit);
++
++MODULE_AUTHOR("Silex Linux Dandelion");
++MODULE_DESCRIPTION("Native Linux HCI driver for MediaTek MT6765 CONNSYS Bluetooth over WMT/STP");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/misc/mediatek/connectivity/common/common_main/core/include/wmt_func.h b/drivers/misc/mediatek/connectivity/common/common_main/core/include/wmt_func.h
+index 9145bb205..0d0ddc4a1 100644
+--- a/drivers/misc/mediatek/connectivity/common/common_main/core/include/wmt_func.h
++++ b/drivers/misc/mediatek/connectivity/common/common_main/core/include/wmt_func.h
+@@ -50,7 +50,7 @@
+ #define CFG_FUNC_GPS_SUPPORT 1
+ #define CFG_FUNC_GPSL5_SUPPORT 1
+ #else
+-#define CFG_FUNC_GPS_SUPPORT 0
++#define CFG_FUNC_GPS_SUPPORT 1
+ #define CFG_FUNC_GPSL5_SUPPORT 0
+ #endif
+ 
+diff --git a/drivers/misc/mediatek/connectivity/gps/Makefile b/drivers/misc/mediatek/connectivity/gps/Makefile
+new file mode 100644
+index 000000000..326f7766b
+--- /dev/null
++++ b/drivers/misc/mediatek/connectivity/gps/Makefile
+@@ -0,0 +1 @@
++obj-m += gps_mtk_stp.o
+diff --git a/drivers/misc/mediatek/connectivity/gps/gps_mtk_stp.c b/drivers/misc/mediatek/connectivity/gps/gps_mtk_stp.c
+new file mode 100644
+index 000000000..04febc53e
+--- /dev/null
++++ b/drivers/misc/mediatek/connectivity/gps/gps_mtk_stp.c
+@@ -0,0 +1,184 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Linux character device (/dev/stpgps) for MediaTek MT6765 CONNSYS GPS over WMT/STP
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/fs.h>
++#include <linux/miscdevice.h>
++#include <linux/mutex.h>
++#include <linux/wait.h>
++#include <linux/poll.h>
++#include <linux/uaccess.h>
++#include <linux/slab.h>
++
++#define WMTDRV_TYPE_GPS      2
++#define GPS_TASK_INDX        2
++#define MTK_WCN_BOOL_FALSE   0
++#define GPS_BUF_SIZE         4096
++
++extern int mtk_wcn_wmt_func_on(int type);
++extern int mtk_wcn_wmt_func_off(int type);
++extern int mtk_wcn_stp_is_ready(void);
++extern int mtk_wcn_stp_register_event_cb(int type, void (*func)(void));
++extern int mtk_wcn_stp_send_data(const unsigned char *buffer, unsigned int length, unsigned char type);
++extern int mtk_wcn_stp_receive_data(unsigned char *buffer, unsigned int length, unsigned char type);
++extern int mtk_wcn_stp_is_rxqueue_empty(unsigned char type);
++
++static DEFINE_MUTEX(gps_open_lock);
++static DEFINE_MUTEX(gps_rw_lock);
++static DECLARE_WAIT_QUEUE_HEAD(gps_wq);
++static bool gps_opened;
++
++static void gps_stp_event_cb(void)
++{
++	wake_up_interruptible(&gps_wq);
++}
++
++static int gps_open(struct inode *inode, struct file *file)
++{
++	int ret = 0;
++
++	mutex_lock(&gps_open_lock);
++	if (gps_opened) {
++		mutex_unlock(&gps_open_lock);
++		return -EBUSY;
++	}
++
++	pr_info("gps_mtk_stp: turning on CONNSYS GPS via WMT...\n");
++	if (mtk_wcn_wmt_func_on(WMTDRV_TYPE_GPS) == MTK_WCN_BOOL_FALSE) {
++		pr_err("gps_mtk_stp: mtk_wcn_wmt_func_on(WMTDRV_TYPE_GPS) failed\n");
++		ret = -EIO;
++		goto out;
++	}
++	if (mtk_wcn_stp_is_ready() == MTK_WCN_BOOL_FALSE) {
++		pr_err("gps_mtk_stp: STP not ready\n");
++		mtk_wcn_wmt_func_off(WMTDRV_TYPE_GPS);
++		ret = -EIO;
++		goto out;
++	}
++
++	mtk_wcn_stp_register_event_cb(GPS_TASK_INDX, gps_stp_event_cb);
++	gps_opened = true;
++	pr_info("gps_mtk_stp: CONNSYS GPS ON (/dev/stpgps ready)\n");
++out:
++	mutex_unlock(&gps_open_lock);
++	return ret;
++}
++
++static int gps_release(struct inode *inode, struct file *file)
++{
++	mutex_lock(&gps_open_lock);
++	if (gps_opened) {
++		gps_opened = false;
++		mtk_wcn_stp_register_event_cb(GPS_TASK_INDX, NULL);
++		mtk_wcn_wmt_func_off(WMTDRV_TYPE_GPS);
++		pr_info("gps_mtk_stp: CONNSYS GPS OFF\n");
++	}
++	mutex_unlock(&gps_open_lock);
++	return 0;
++}
++
++static ssize_t gps_read(struct file *file, char __user *buf, size_t count, loff_t *ppos)
++{
++	u8 *kbuf;
++	int ret;
++
++	if (count > GPS_BUF_SIZE)
++		count = GPS_BUF_SIZE;
++
++	if (mtk_wcn_stp_is_rxqueue_empty(GPS_TASK_INDX)) {
++		if (file->f_flags & O_NONBLOCK)
++			return -EAGAIN;
++		ret = wait_event_interruptible(gps_wq, !mtk_wcn_stp_is_rxqueue_empty(GPS_TASK_INDX));
++		if (ret)
++			return ret;
++	}
++
++	kbuf = kmalloc(count, GFP_KERNEL);
++	if (!kbuf)
++		return -ENOMEM;
++
++	mutex_lock(&gps_rw_lock);
++	ret = mtk_wcn_stp_receive_data(kbuf, count, GPS_TASK_INDX);
++	mutex_unlock(&gps_rw_lock);
++
++	if (ret > 0) {
++		if (copy_to_user(buf, kbuf, ret))
++			ret = -EFAULT;
++	}
++	kfree(kbuf);
++	return ret;
++}
++
++static ssize_t gps_write(struct file *file, const char __user *buf, size_t count, loff_t *ppos)
++{
++	u8 *kbuf;
++	int ret;
++
++	if (count == 0)
++		return 0;
++	if (count > GPS_BUF_SIZE)
++		count = GPS_BUF_SIZE;
++
++	kbuf = memdup_user(buf, count);
++	if (IS_ERR(kbuf))
++		return PTR_ERR(kbuf);
++
++	mutex_lock(&gps_rw_lock);
++	ret = mtk_wcn_stp_send_data(kbuf, count, GPS_TASK_INDX);
++	mutex_unlock(&gps_rw_lock);
++
++	kfree(kbuf);
++	return ret > 0 ? ret : -EIO;
++}
++
++static __poll_t gps_poll(struct file *file, poll_table *wait)
++{
++	__poll_t mask = EPOLLOUT | EPOLLWRNORM;
++
++	poll_wait(file, &gps_wq, wait);
++	if (!mtk_wcn_stp_is_rxqueue_empty(GPS_TASK_INDX))
++		mask |= EPOLLIN | EPOLLRDNORM;
++	return mask;
++}
++
++static const struct file_operations gps_fops = {
++	.owner = THIS_MODULE,
++	.open = gps_open,
++	.release = gps_release,
++	.read = gps_read,
++	.write = gps_write,
++	.poll = gps_poll,
++};
++
++static struct miscdevice gps_miscdev = {
++	.minor = MISC_DYNAMIC_MINOR,
++	.name = "stpgps",
++	.fops = &gps_fops,
++	.mode = 0660,
++};
++
++static int __init gps_mtk_stp_init(void)
++{
++	int err = misc_register(&gps_miscdev);
++
++	if (err)
++		pr_err("gps_mtk_stp: misc_register failed (%d)\n", err);
++	else
++		pr_info("gps_mtk_stp: registered /dev/stpgps\n");
++	return err;
++}
++
++static void __exit gps_mtk_stp_exit(void)
++{
++	misc_deregister(&gps_miscdev);
++}
++
++module_init(gps_mtk_stp_init);
++module_exit(gps_mtk_stp_exit);
++
++MODULE_AUTHOR("Silex Linux Dandelion");
++MODULE_DESCRIPTION("Linux /dev/stpgps driver for MediaTek MT6765 CONNSYS GPS over WMT/STP");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

@@ -1,0 +1,51 @@
+# Core system & init
+systemd
+systemd-sysv
+dbus
+dbus-user-session
+udev
+kmod
+sudo
+locales
+tzdata
+ca-certificates
+
+# Networking & rescue/debug
+network-manager
+openssh-server
+iproute2
+iputils-ping
+curl
+wpasupplicant
+
+# Storage, swap & hardware tools
+e2fsprogs
+util-linux
+i2c-tools
+alsa-utils
+pipewire-audio
+wireplumber
+
+# Graphics & Plasma Mobile complete core
+seatd
+greetd
+plasma-mobile
+kwin-wayland
+plasma-workspace-wayland
+kscreen
+powerdevil
+plasma-nm
+plasma-pa
+maliit-keyboard
+xdg-desktop-portal-kde
+konsole
+qml-module-org-kde-kirigami2
+qml6-module-qtquick-controls
+fonts-noto-core
+libgl1-mesa-dri
+libegl1
+libgles2
+mesa-vulkan-drivers
+libvulkan1
+qt6-wayland
+xwayland

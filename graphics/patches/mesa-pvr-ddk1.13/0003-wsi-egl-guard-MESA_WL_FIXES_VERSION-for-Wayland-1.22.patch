@@ -1,0 +1,69 @@
+From ef965ee0723cb700b413fe791de6eb25b81c099f Mon Sep 17 00:00:00 2001
+From: plmzaq2112 <plmzaq2112@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 23:38:39 +0800
+Subject: [PATCH 3/7] wsi/egl: guard MESA_WL_FIXES_VERSION for Wayland 1.22
+ runtime compatibility
+
+---
+ src/egl/drivers/dri2/platform_wayland.c                | 2 ++
+ src/vulkan/device-select-layer/device_select_wayland.c | 2 ++
+ src/vulkan/wsi/wsi_common_wayland.c                    | 2 ++
+ 3 files changed, 6 insertions(+)
+
+diff --git a/src/egl/drivers/dri2/platform_wayland.c b/src/egl/drivers/dri2/platform_wayland.c
+index ae2b7ec..d3ad450 100644
+--- a/src/egl/drivers/dri2/platform_wayland.c
++++ b/src/egl/drivers/dri2/platform_wayland.c
+@@ -2339,11 +2339,13 @@ static const struct wp_presentation_listener presentation_listener = {
+    presentation_handle_clock_id,
+ };
+ 
++#if 0 /* disabled for Wayland 1.22 runtime compatibility */
+ #if defined(WL_FIXES_ACK_GLOBAL_REMOVE)
+ #define MESA_WL_FIXES_VERSION 2
+ #elif defined(WL_FIXES_INTERFACE)
+ #define MESA_WL_FIXES_VERSION 1
+ #endif
++#endif
+ 
+ static void
+ registry_handle_global_drm(void *data, struct wl_registry *registry,
+diff --git a/src/vulkan/device-select-layer/device_select_wayland.c b/src/vulkan/device-select-layer/device_select_wayland.c
+index 6077ba4..efb6c21 100644
+--- a/src/vulkan/device-select-layer/device_select_wayland.c
++++ b/src/vulkan/device-select-layer/device_select_wayland.c
+@@ -158,11 +158,13 @@ static const struct zwp_linux_dmabuf_feedback_v1_listener dmabuf_feedback_listen
+    .done = default_dmabuf_feedback_done,
+ };
+ 
++#if 0 /* disabled for Wayland 1.22 runtime compatibility */
+ #if defined(WL_FIXES_ACK_GLOBAL_REMOVE)
+ #define MESA_WL_FIXES_VERSION 2
+ #elif defined(WL_FIXES_INTERFACE)
+ #define MESA_WL_FIXES_VERSION 1
+ #endif
++#endif
+ 
+ static void
+ device_select_registry_global(void *data, struct wl_registry *registry, uint32_t name,
+diff --git a/src/vulkan/wsi/wsi_common_wayland.c b/src/vulkan/wsi/wsi_common_wayland.c
+index e38e282..bee2a11 100644
+--- a/src/vulkan/wsi/wsi_common_wayland.c
++++ b/src/vulkan/wsi/wsi_common_wayland.c
+@@ -1491,11 +1491,13 @@ static const struct wp_presentation_listener presentation_listener = {
+    presentation_handle_clock_id,
+ };
+ 
++#if 0 /* disabled for Wayland 1.22 runtime compatibility */
+ #if defined(WL_FIXES_ACK_GLOBAL_REMOVE)
+ #define MESA_WL_FIXES_VERSION 2
+ #elif defined(WL_FIXES_INTERFACE)
+ #define MESA_WL_FIXES_VERSION 1
+ #endif
++#endif
+ 
+ static void
+ registry_handle_global(void *data, struct wl_registry *registry,
+-- 
+2.53.0
+

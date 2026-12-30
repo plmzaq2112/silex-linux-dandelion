@@ -1,0 +1,206 @@
+#!/bin/sh
+# silex-linux-dandelion (MT6762G / Redmi 9A) initramfs /init
+# Boot flow:
+#   1. Mount virtual filesystems & bring up USB Gadget (ACM + NCM) early for rescue
+#   2. Locate GPT partitions: super (ext4) & userdata (ext4)
+#   3. Mount super -> rootfs.sqsh (ro) + modules.sqsh + firmware.sqsh
+#   4. Compose OverlayFS (lower=rootfs.sqsh, upper=userdata/overlay/upper)
+#   5. Move /mnt/super into /newroot/mnt/super (for swapfile) and switch_root
+#   6. Fallback to legacy userdata rootfs or rescue USB/serial shell on failure
+
+BB=/bin/busybox
+$BB --install -s /bin 2>/dev/null
+$BB --install -s /sbin 2>/dev/null
+
+mount -t proc proc /proc 2>/dev/null
+mount -t sysfs sysfs /sys 2>/dev/null
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || mount -t tmpfs tmpfs /dev 2>/dev/null
+mkdir -p /dev/pts /dev/shm /tmp /mnt/super /mnt/userdata /mnt/ro /newroot 2>/dev/null
+mount -t devpts devpts /dev/pts 2>/dev/null
+mount -t tmpfs tmpfs /dev/shm 2>/dev/null
+mount -t tmpfs tmpfs /tmp 2>/dev/null
+
+hostname dandelion 2>/dev/null
+
+msg() {
+	echo "silex-init: $*" > /dev/kmsg 2>/dev/null
+	echo "silex-init: $*" > /dev/tty0 2>/dev/null
+}
+
+G=/sys/kernel/config/usb_gadget/g1
+
+setup_gadget() {
+	mount -t configfs none /sys/kernel/config 2>/dev/null
+	[ -d "$G" ] || mkdir -p "$G" 2>/dev/null || return 1
+	echo 0x1d6b > "$G/idVendor"
+	echo 0x0104 > "$G/idProduct"
+	echo 0x0100 > "$G/bcdDevice"
+	echo 0x0200 > "$G/bcdUSB"
+
+	mkdir -p "$G/strings/0x409" 2>/dev/null
+	echo 0123456789 > "$G/strings/0x409/serialnumber"
+	echo SilexLinux > "$G/strings/0x409/manufacturer"
+	echo dandelion > "$G/strings/0x409/product"
+
+	mkdir -p "$G/configs/c.1/strings/0x409" 2>/dev/null
+	echo "ACM+NCM" > "$G/configs/c.1/strings/0x409/configuration"
+	echo 500 > "$G/configs/c.1/MaxPower" 2>/dev/null
+
+	mkdir -p "$G/functions/acm.usb0" 2>/dev/null
+	mkdir -p "$G/functions/ncm.usb0" 2>/dev/null
+	echo 02:1d:6b:01:04:01 > "$G/functions/ncm.usb0/dev_addr" 2>/dev/null
+	echo 02:1d:6b:01:04:02 > "$G/functions/ncm.usb0/host_addr" 2>/dev/null
+
+	ln -sf "$G/functions/acm.usb0" "$G/configs/c.1/" 2>/dev/null
+	ln -sf "$G/functions/ncm.usb0" "$G/configs/c.1/" 2>/dev/null
+	return 0
+}
+
+bind_udc() {
+	UDC=""
+	i=0
+	while [ "$i" -lt 30 ]; do
+		UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+		[ -n "$UDC" ] && break
+		i=$((i + 1))
+		sleep 1
+	done
+	if [ -z "$UDC" ]; then
+		msg "no UDC found, USB rescue unavailable"
+		return 1
+	fi
+	j=0
+	while [ "$j" -lt 10 ]; do
+		if echo "$UDC" > "$G/UDC" 2>/dev/null; then
+			msg "USB gadget bound to $UDC"
+			return 0
+		fi
+		j=$((j + 1))
+		sleep 1
+	done
+	msg "UDC bind failed"
+	return 1
+}
+
+find_part_by_name() {
+	target="$1"
+	fallback="$2"
+	for ue in /sys/block/mmcblk0/mmcblk0p*/uevent; do
+		[ -f "$ue" ] || continue
+		if grep -qx "PARTNAME=$target" "$ue" 2>/dev/null; then
+			devname=$(basename "$(dirname "$ue")")
+			echo "/dev/$devname"
+			return 0
+		fi
+	done
+	echo "$fallback"
+}
+
+wait_block() {
+	dev="$1"
+	i=0
+	while [ ! -b "$dev" ] && [ "$i" -lt 30 ]; do
+		i=$((i + 1))
+		sleep 1
+	done
+	[ -b "$dev" ]
+}
+
+rescue_shell() {
+	msg "entering rescue shell ($1)"
+	if [ -d /sys/class/net/usb0 ] || sleep 2; then
+		if [ -d /sys/class/net/usb0 ]; then
+			ifconfig usb0 192.168.42.1 netmask 255.255.255.0 up
+			cat > /tmp/udhcpd.conf <<'EOF'
+start 192.168.42.2
+end 192.168.42.20
+interface usb0
+opt subnet 255.255.255.0
+opt router 192.168.42.1
+opt dns 192.168.42.1
+opt lease 86400
+EOF
+			touch /tmp/udhcpd.leases
+			udhcpd -S /tmp/udhcpd.leases /tmp/udhcpd.conf
+			telnetd -l /bin/sh -p 23
+			msg "rescue net up: usb0=192.168.42.1 (telnetd:23)"
+		fi
+	fi
+	while true; do
+		if [ -c /dev/ttyGS0 ]; then
+			setsid sh -c 'exec /bin/sh </dev/ttyGS0 >/dev/ttyGS0 2>&1'
+		else
+			/bin/sh
+		fi
+		sleep 1
+	done
+}
+
+handover_and_switch() {
+	umount /dev/shm 2>/dev/null
+	umount /tmp 2>/dev/null
+	mount --move /proc /newroot/proc
+	mount --move /sys /newroot/sys
+	mount --move /dev /newroot/dev
+	msg "switch_root -> /sbin/init"
+	exec switch_root /newroot /sbin/init
+}
+
+# 1. Bring up early USB Gadget (rescue & early console)
+setup_gadget && bind_udc
+
+# Check cmdline for forced rescue shell
+if grep -qw "silex.rescue" /proc/cmdline 2>/dev/null; then
+	rescue_shell "cmdline silex.rescue"
+fi
+
+# 2. Wait for eMMC partitions
+SUPER_DEV=$(find_part_by_name "super" "/dev/mmcblk0p38")
+USERDATA_DEV=$(find_part_by_name "userdata" "/dev/mmcblk0p41")
+
+wait_block "$USERDATA_DEV" || rescue_shell "eMMC block device timeout"
+
+# 3. Primary boot path: super (rootfs.sqsh) + userdata (OverlayFS)
+if [ -b "$SUPER_DEV" ] && mount -t ext4 -o rw,noatime "$SUPER_DEV" /mnt/super 2>/dev/null; then
+	if [ -f /mnt/super/rootfs.sqsh ]; then
+		msg "found /mnt/super/rootfs.sqsh, composing OverlayFS"
+		mount -t squashfs -o ro /mnt/super/rootfs.sqsh /mnt/ro || rescue_shell "mount rootfs.sqsh failed"
+		mount -t ext4 -o rw,noatime "$USERDATA_DEV" /mnt/userdata || rescue_shell "mount userdata failed"
+
+		mkdir -p /mnt/userdata/overlay/upper /mnt/userdata/overlay/work
+		mount -t overlay overlay \
+			-o lowerdir=/mnt/ro,upperdir=/mnt/userdata/overlay/upper,workdir=/mnt/userdata/overlay/work \
+			/newroot || rescue_shell "mount overlayfs failed"
+
+		# Mount decoupled modules & firmware if present
+		if [ -f /mnt/super/modules.sqsh ]; then
+			mkdir -p /newroot/usr/lib/modules
+			mount -t squashfs -o ro /mnt/super/modules.sqsh /newroot/usr/lib/modules || msg "warn: modules.sqsh mount failed"
+		fi
+		if [ -f /mnt/super/firmware.sqsh ]; then
+			mkdir -p /newroot/usr/lib/firmware
+			mount -t squashfs -o ro /mnt/super/firmware.sqsh /newroot/usr/lib/firmware || msg "warn: firmware.sqsh mount failed"
+		fi
+
+		# Hand over super/userdata/ro mount points into /newroot for swapfile & inspection
+		mkdir -p /newroot/mnt/super /newroot/mnt/userdata /newroot/mnt/ro
+		mount --move /mnt/super /newroot/mnt/super
+		mount --move /mnt/userdata /newroot/mnt/userdata
+		mount --move /mnt/ro /newroot/mnt/ro
+
+		[ -x /newroot/sbin/init ] || [ -L /newroot/sbin/init ] || rescue_shell "/sbin/init missing in overlay"
+		handover_and_switch
+	fi
+	umount /mnt/super 2>/dev/null
+fi
+
+# 4. Legacy fallback: direct ext4 rootfs on userdata (pre-squashfs migration)
+if mount -t ext4 -o rw,noatime "$USERDATA_DEV" /newroot 2>/dev/null; then
+	if [ -x /newroot/sbin/init ] || [ -L /newroot/sbin/init ]; then
+		msg "fallback: booting legacy rootfs on $USERDATA_DEV"
+		handover_and_switch
+	fi
+	umount /newroot 2>/dev/null
+fi
+
+rescue_shell "no bootable rootfs found"

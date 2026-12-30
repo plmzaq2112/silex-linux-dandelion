@@ -1,0 +1,234 @@
+From a29ca8d8bc83fbf8420547a60ab08f7ac260c613 Mon Sep 17 00:00:00 2001
+From: plmzaq2112 <plmzaq2112@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:26:23 +0800
+Subject: [PATCH 6/7] pvr: enable 2D Morton-twiddled sampled textures and
+ respect PIPE_MAP_UNSYNCHRONIZED
+
+---
+ src/gallium/drivers/pvr/pvr_context.c | 104 +++++++++++++++++++++++---
+ src/gallium/drivers/pvr/pvr_context.h |   1 +
+ src/gallium/drivers/pvr/pvr_job.c     |  22 ++++--
+ src/gallium/drivers/pvr/pvr_screen.c  |  14 ++++
+ 4 files changed, 124 insertions(+), 17 deletions(-)
+
+diff --git a/src/gallium/drivers/pvr/pvr_context.c b/src/gallium/drivers/pvr/pvr_context.c
+index 8c7fc69..c16f8ed 100644
+--- a/src/gallium/drivers/pvr/pvr_context.c
++++ b/src/gallium/drivers/pvr/pvr_context.c
+@@ -378,6 +378,34 @@ pvr_flush_resource(struct pipe_context *p, struct pipe_resource *r)
+    pvr_gpu_wait_idle(pvr_screen(p->screen));
+ }
+ 
++static inline uint32_t
++pvr_part1by1(uint32_t x)
++{
++   x &= 0x0000ffffu;
++   x = (x | (x << 8)) & 0x00ff00ffu;
++   x = (x | (x << 4)) & 0x0f0f0f0fu;
++   x = (x | (x << 2)) & 0x33333333u;
++   x = (x | (x << 1)) & 0x55555555u;
++   return x;
++}
++
++/* Exact PowerVR Rogue 2D Morton twiddle index (matches usclib_twiddle2d in pco/usclib/tex.cl) */
++static inline uint32_t
++pvr_twiddle_2d_idx(uint32_t x, uint32_t y, uint32_t tw_w, uint32_t tw_h)
++{
++   uint32_t min_dim = MIN2(tw_w, tw_h);
++   uint32_t common_bits = (uint32_t)__builtin_ctz(min_dim);
++   uint32_t common_mask = (1u << common_bits) - 1u;
++   uint32_t common = pvr_part1by1(y & common_mask) | (pvr_part1by1(x & common_mask) << 1);
++   uint32_t remaining = (x >> common_bits) | (y >> common_bits);
++   return common | (remaining << (common_bits * 2u));
++}
++
++struct pvr_transfer {
++   struct pipe_transfer base;
++   uint8_t *staging;
++};
++
+ static void *
+ pvr_transfer_map(struct pipe_context *pctx,
+                  struct pipe_resource *pres,
+@@ -387,36 +415,90 @@ pvr_transfer_map(struct pipe_context *pctx,
+                  struct pipe_transfer **ptrans)
+ {
+    struct pvr_context *ctx = pvr_context(pctx);
+-   if (usage & (PIPE_MAP_READ | PIPE_MAP_WRITE)) {
++   /* Respect PIPE_MAP_UNSYNCHRONIZED so ring-buffered VBOs never stall the GPU pipeline! */
++   if ((usage & (PIPE_MAP_READ | PIPE_MAP_WRITE)) && !(usage & PIPE_MAP_UNSYNCHRONIZED)) {
+       pvr_flush_pending_clear(ctx);
+       pvr_gpu_wait_idle(pvr_screen(pctx->screen));
+    }
+    struct pvr_resource *res = pvr_resource(pres);
+-   struct pipe_transfer *trans = slab_alloc(&ctx->transfer_pool);
+-   if (!trans)
++   struct pvr_transfer *pt = CALLOC_STRUCT(pvr_transfer);
++   if (!pt)
+       return NULL;
+ 
+-   memset(trans, 0, sizeof(*trans));
++   struct pipe_transfer *trans = &pt->base;
+    pipe_resource_reference(&trans->resource, pres);
+    trans->level = level;
+    trans->usage = usage;
+    trans->box = *box;
+-   trans->stride = res->stride;
+-   *ptrans = trans;
++   unsigned bpp = MAX2(util_format_get_blocksize(pres->format), 1U);
+ 
+    uint8_t *map = pvr_bo_map(res->bo);
+-   if (!map)
++   if (!map) {
++      pipe_resource_reference(&trans->resource, NULL);
++      FREE(pt);
+       return NULL;
+-   unsigned bpp = util_format_get_blocksize(pres->format);
+-   return map + box->y * res->stride + box->x * bpp;
++   }
++
++   if (res->twiddled) {
++      uint32_t st_stride = (uint32_t)box->width * bpp;
++      pt->staging = malloc((size_t)st_stride * (size_t)box->height);
++      if (!pt->staging) {
++         pipe_resource_reference(&trans->resource, NULL);
++         FREE(pt);
++         return NULL;
++      }
++      trans->stride = st_stride;
++      if (usage & PIPE_MAP_READ) {
++         uint32_t tw_w = util_next_power_of_two(pres->width0);
++         uint32_t tw_h = util_next_power_of_two(pres->height0);
++         for (int dy = 0; dy < box->height; dy++) {
++            uint32_t y = (uint32_t)(box->y + dy);
++            uint8_t *dst_row = pt->staging + (size_t)dy * st_stride;
++            for (int dx = 0; dx < box->width; dx++) {
++               uint32_t x = (uint32_t)(box->x + dx);
++               uint32_t tidx = pvr_twiddle_2d_idx(x, y, tw_w, tw_h);
++               memcpy(dst_row + (size_t)dx * bpp, map + (size_t)tidx * bpp, bpp);
++            }
++         }
++      }
++      *ptrans = trans;
++      return pt->staging;
++   }
++
++   trans->stride = res->stride;
++   *ptrans = trans;
++   return map + (size_t)box->y * res->stride + (size_t)box->x * bpp;
+ }
+ 
+ static void
+ pvr_transfer_unmap(struct pipe_context *pctx, struct pipe_transfer *trans)
+ {
+-   struct pvr_context *ctx = pvr_context(pctx);
++   (void)pctx;
++   struct pvr_transfer *pt = (struct pvr_transfer *)trans;
++   struct pvr_resource *res = pvr_resource(trans->resource);
++   if (pt->staging) {
++      if (trans->usage & PIPE_MAP_WRITE) {
++         uint8_t *map = pvr_bo_map(res->bo);
++         if (map) {
++            unsigned bpp = MAX2(util_format_get_blocksize(res->base.format), 1U);
++            uint32_t tw_w = util_next_power_of_two(res->base.width0);
++            uint32_t tw_h = util_next_power_of_two(res->base.height0);
++            const struct pipe_box *box = &trans->box;
++            for (int dy = 0; dy < box->height; dy++) {
++               uint32_t y = (uint32_t)(box->y + dy);
++               const uint8_t *src_row = pt->staging + (size_t)dy * trans->stride;
++               for (int dx = 0; dx < box->width; dx++) {
++                  uint32_t x = (uint32_t)(box->x + dx);
++                  uint32_t tidx = pvr_twiddle_2d_idx(x, y, tw_w, tw_h);
++                  memcpy(map + (size_t)tidx * bpp, src_row + (size_t)dx * bpp, bpp);
++               }
++            }
++         }
++      }
++      free(pt->staging);
++   }
+    pipe_resource_reference(&trans->resource, NULL);
+-   slab_free(&ctx->transfer_pool, trans);
++   FREE(pt);
+ }
+ 
+ struct pipe_context *
+diff --git a/src/gallium/drivers/pvr/pvr_context.h b/src/gallium/drivers/pvr/pvr_context.h
+index 9edcf4e..f6dd613 100644
+--- a/src/gallium/drivers/pvr/pvr_context.h
++++ b/src/gallium/drivers/pvr/pvr_context.h
+@@ -18,6 +18,7 @@ struct pvr_resource {
+    struct renderonly_scanout *scanout;
+    int cma_dmabuf_fd;
+    uint32_t stride;
++   bool twiddled;
+ };
+ 
+ struct pvr_shader_state {
+diff --git a/src/gallium/drivers/pvr/pvr_job.c b/src/gallium/drivers/pvr/pvr_job.c
+index b03bf4b..e550f39 100644
+--- a/src/gallium/drivers/pvr/pvr_job.c
++++ b/src/gallium/drivers/pvr/pvr_job.c
+@@ -1565,7 +1565,7 @@ pvr_pack_tex_smp_desc(struct pvr_screen *screen,
+    }
+ 
+    pvr_csb_pack (&desc[0], TEXSTATE_IMAGE_WORD0, w0) {
+-      w0.textype = ROGUE_TEXSTATE_TEXTYPE_STRIDE;
++      w0.textype = res->twiddled ? ROGUE_TEXSTATE_TEXTYPE_2D : ROGUE_TEXSTATE_TEXTYPE_STRIDE;
+       w0.texformat = hw_fmt;
+       w0.smpcnt = 0;
+       w0.swiz0 = pvr_compose_hw_swiz(fmt_swiz, view->swizzle_r, 0);
+@@ -1577,11 +1577,21 @@ pvr_pack_tex_smp_desc(struct pvr_screen *screen,
+       w0.width = w - 1U;
+       w0.height = h - 1U;
+    }
+-   pvr_csb_pack (&desc[1], TEXSTATE_STRIDE_IMAGE_WORD1, w1) {
+-      w1.stride = stride_texels - 1U;
+-      w1.num_mip_levels = 1;
+-      w1.mipmaps_present = false;
+-      w1.texaddr = PVR_DEV_ADDR(res->bo->gpu_va);
++   if (res->twiddled) {
++      pvr_csb_pack (&desc[1], TEXSTATE_IMAGE_WORD1, w1) {
++         w1.num_mip_levels = 1;
++         w1.mipmaps_present = false;
++         w1.baselevel = 0;
++         w1.depth = 0;
++         w1.texaddr = PVR_DEV_ADDR(res->bo->gpu_va);
++      }
++   } else {
++      pvr_csb_pack (&desc[1], TEXSTATE_STRIDE_IMAGE_WORD1, w1) {
++         w1.stride = stride_texels - 1U;
++         w1.num_mip_levels = 1;
++         w1.mipmaps_present = false;
++         w1.texaddr = PVR_DEV_ADDR(res->bo->gpu_va);
++      }
+    }
+    pvr_csb_pack (&desc[2], TEXSTATE_SAMPLER_WORD0, s0) {
+       bool mag_lin = samp && samp->mag_img_filter == PIPE_TEX_FILTER_LINEAR;
+diff --git a/src/gallium/drivers/pvr/pvr_screen.c b/src/gallium/drivers/pvr/pvr_screen.c
+index 613d10a..d606517 100644
+--- a/src/gallium/drivers/pvr/pvr_screen.c
++++ b/src/gallium/drivers/pvr/pvr_screen.c
+@@ -181,6 +181,20 @@ pvr_resource_create(struct pipe_screen *pscreen,
+    uint32_t size = util_format_get_2d_size(templat->format, stride, templat->height0);
+    res->stride = stride;
+    res->cma_dmabuf_fd = -1;
++   res->twiddled = false;
++
++   /* Use PowerVR Rogue 2D Morton-twiddled layout for sampled-only 2D textures (2x-4x better TPU L1 locality!) */
++   if (templat->target == PIPE_TEXTURE_2D &&
++       !(templat->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_SHARED | PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)) &&
++       templat->width0 >= 16 && templat->height0 >= 16 &&
++       templat->width0 <= 2048 && templat->height0 <= 2048 &&
++       !util_format_is_compressed(templat->format)) {
++      uint32_t tw_w = util_next_power_of_two(templat->width0);
++      uint32_t tw_h = util_next_power_of_two(templat->height0);
++      uint32_t bpp = MAX2(util_format_get_blocksize(templat->format), 1U);
++      res->twiddled = true;
++      size = tw_w * tw_h * bpp;
++   }
+ 
+    if ((templat->bind & PIPE_BIND_SCANOUT) && screen->ro) {
+       struct winsys_handle handle = { 0 };
+-- 
+2.53.0
+

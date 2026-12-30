@@ -1,0 +1,556 @@
+From 8c36f8e25c75f724920e502f537511b87da1fdfa Mon Sep 17 00:00:00 2001
+From: plmzaq2112 <plmzaq2112@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 22:39:45 +0800
+Subject: [PATCH 2/7] pvr: remove temporary PVR13_* probe hooks and register
+ GE8320 as conformant
+
+---
+ src/imagination/vulkan/pvr_arch_cmd_buffer.c  |  45 +----
+ src/imagination/vulkan/pvr_arch_framebuffer.c |  10 --
+ src/imagination/vulkan/pvr_arch_job_render.c  |  23 ---
+ src/imagination/vulkan/pvr_arch_queue.c       |  29 ---
+ src/imagination/vulkan/pvr_physical_device.c  |   1 +
+ .../winsys/pvrsrvkm/pvr_arch_srv_job_render.c |  33 ----
+ .../vulkan/winsys/pvrsrvkm/pvr_srv.c          |  29 +--
+ .../vulkan/winsys/pvrsrvkm/pvr_srv_bridge.c   | 169 ------------------
+ 8 files changed, 6 insertions(+), 333 deletions(-)
+
+diff --git a/src/imagination/vulkan/pvr_arch_cmd_buffer.c b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+index 5050e55..dd6f307 100644
+--- a/src/imagination/vulkan/pvr_arch_cmd_buffer.c
++++ b/src/imagination/vulkan/pvr_arch_cmd_buffer.c
+@@ -2579,20 +2579,6 @@ VkResult pvr_arch_cmd_buffer_end_sub_cmd(struct pvr_cmd_buffer *cmd_buffer)
+       if (result != VK_SUCCESS)
+          return pvr_cmd_buffer_set_error_unwarned(cmd_buffer, result);
+ 
+-      if (getenv("PVR_DUMP_CS") && gfx_sub_cmd->control_stream.start) {
+-         const uint8_t *cs = gfx_sub_cmd->control_stream.start;
+-         uint32_t cs_len =
+-            (const uint8_t *)gfx_sub_cmd->control_stream.next - cs;
+-
+-         fprintf(stderr, "pvr-cs len=%u\n", cs_len);
+-         for (uint32_t off = 0; off < cs_len && off < 1024; off += 16) {
+-            fprintf(stderr, "pvr-cs %04x:", off);
+-            for (uint32_t i = 0; i < 16 && off + i < cs_len; i++)
+-               fprintf(stderr, " %02x", cs[off + i]);
+-            fprintf(stderr, "\n");
+-         }
+-      }
+-
+       if (gfx_sub_cmd->view_index_wanted) {
+          result = pvr_csb_gfx_build_view_index_ctrl_stream(
+             device,
+@@ -7221,10 +7207,7 @@ pvr_setup_isp_faces_and_control(struct pvr_cmd_buffer *const cmd_buffer,
+          ispctl.visreg = cmd_buffer->state.vis_reg;
+       }
+ 
+-      /* The 1.13 ISP scissor table works. PVR13_NOSCISSOR=1 disables it and
+-       * leaves clipping to the (16 px granular) region clip, useful for A/B.
+-       */
+-      ispctl.scenable = !rasterizer_discard && !getenv("PVR13_NOSCISSOR");
++      ispctl.scenable = !rasterizer_discard;
+ 
+       ppp_state->isp.control_struct = ispctl;
+    }
+@@ -7469,18 +7452,6 @@ pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
+          word1.scw1_ymin = y;
+       }
+ 
+-      if (getenv("PVR13_SCISSOR_SWAP")) {
+-         scissor_words.w0 = (scissor_words.w0 >> 16) | (scissor_words.w0 << 16);
+-         scissor_words.w1 = (scissor_words.w1 >> 16) | (scissor_words.w1 << 16);
+-      }
+-      if (getenv("PVR13_DUMP_SCISSOR")) {
+-         fprintf(stderr,
+-                 "pvr-scissor: rect=(%u,%u %ux%u) w0=%08x w1=%08x idx=%u\n",
+-                 x, y, width, height, scissor_words.w0, scissor_words.w1,
+-                 (unsigned)util_dynarray_num_elements(&cmd_buffer->scissor_array,
+-                                                      struct pvr_scissor_words));
+-      }
+-
+       if (cmd_buffer->scissor_array.size &&
+           cmd_buffer->scissor_words.w0 == scissor_words.w0 &&
+           cmd_buffer->scissor_words.w1 == scissor_words.w1) {
+@@ -7497,25 +7468,15 @@ pvr_setup_isp_depth_bias_scissor_state(struct pvr_cmd_buffer *const cmd_buffer)
+       /* We prevent right=-1 with the multiplication. */
+       /* TODO: Is there a better way of doing this? */
+       if ((x + width) != 0U)
+-         right = DIV_ROUND_UP(x + width, region_clip_align_size) -
+-                 (getenv("PVR13_RGN_EXCL") ? 0U : 1U);
++         right = DIV_ROUND_UP(x + width, region_clip_align_size) - 1U;
+       else
+          right = 0;
+ 
+       if ((y + height) != 0U)
+-         bottom = DIV_ROUND_UP(y + height, region_clip_align_size) -
+-                  (getenv("PVR13_RGN_EXCL") ? 0U : 1U);
++         bottom = DIV_ROUND_UP(y + height, region_clip_align_size) - 1U;
+       else
+          bottom = 0U;
+ 
+-      {
+-         const char *e;
+-         if ((e = getenv("PVR13_RGN_R")))
+-            right = (uint32_t)atoi(e);
+-         if ((e = getenv("PVR13_RGN_B")))
+-            bottom = (uint32_t)atoi(e);
+-      }
+-
+       /* Setup region clip to clip everything outside what was calculated. */
+ 
+       /* FIXME: Should we mask to prevent writing over other words? */
+diff --git a/src/imagination/vulkan/pvr_arch_framebuffer.c b/src/imagination/vulkan/pvr_arch_framebuffer.c
+index 35d0116..da1ab5a 100644
+--- a/src/imagination/vulkan/pvr_arch_framebuffer.c
++++ b/src/imagination/vulkan/pvr_arch_framebuffer.c
+@@ -48,16 +48,6 @@ VkResult PVR_PER_ARCH(ppp_state_create)(struct pvr_device *device,
+       /* 1.13 firmware uses a 16 pixel terminate clip granularity. */
+       term0.clip_right = DIV_ROUND_UP(width, 16) - 1;
+       term0.clip_bottom = DIV_ROUND_UP(height, 16) - 1;
+-
+-      /* 1.13 probe hooks. */
+-      {
+-         const char *e;
+-
+-         if ((e = getenv("PVR13_TERM_R")))
+-            term0.clip_right = (uint32_t)atoi(e);
+-         if ((e = getenv("PVR13_TERM_B")))
+-            term0.clip_bottom = (uint32_t)atoi(e);
+-      }
+    }
+ 
+    pvr_csb_pack (&ppp_state[2], TA_STATE_TERMINATE1, term1) {
+diff --git a/src/imagination/vulkan/pvr_arch_job_render.c b/src/imagination/vulkan/pvr_arch_job_render.c
+index a71a143..df49fd3 100644
+--- a/src/imagination/vulkan/pvr_arch_job_render.c
++++ b/src/imagination/vulkan/pvr_arch_job_render.c
+@@ -779,12 +779,6 @@ static void pvr_geom_state_stream_init(struct pvr_render_ctx *ctx,
+       value.region_stride =
+          DIV_ROUND_UP(rt_dataset->rgn_headers_stride,
+                       ROGUE_CR_TE_PSG_REGION_STRIDE_UNIT_SIZE);
+-      {
+-         const char *e = getenv("PVR13_RGN_STRIDE");
+-
+-         if (e)
+-            value.region_stride = (uint32_t)strtoul(e, NULL, 0);
+-      }
+ 
+       value.forcenewstate = PVR_HAS_QUIRK(dev_info, 52942);
+    }
+@@ -1504,10 +1498,6 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
+    struct pvr_winsys_render_submit_info submit_info;
+    struct pvr_device *device = ctx->device;
+    VkResult result;
+-   uint64_t t_start = 0, t_info = 0, t_ws = 0;
+-
+-   if (getenv("PVR13_TIME"))
+-      t_start = os_time_get_nano();
+ 
+    pvr_render_job_ws_submit_info_init(ctx,
+                                       job,
+@@ -1515,9 +1505,6 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
+                                       wait_frag,
+                                       &submit_info);
+ 
+-   if (t_start)
+-      t_info = os_time_get_nano();
+-
+ #ifdef PVR_BUILD_ARCH_ROGUE
+    if (PVR_IS_DEBUG_SET(DUMP_CONTROL_STREAM)) {
+       /* FIXME: This isn't an ideal method of accessing the information we
+@@ -1540,16 +1527,6 @@ VkResult pvr_arch_render_job_submit(struct pvr_render_ctx *ctx,
+                                            signal_sync_geom,
+                                            signal_sync_frag);
+ 
+-   if (t_start) {
+-      uint64_t now = os_time_get_nano();
+-
+-      fprintf(stderr,
+-              "pvr-time: job=%u init=%llu us ws=%llu us\n",
+-              submit_info.job_num,
+-              (unsigned long long)((t_info - t_start) / 1000),
+-              (unsigned long long)((now - t_info) / 1000));
+-   }
+-
+    if (result != VK_SUCCESS)
+       return result;
+ 
+diff --git a/src/imagination/vulkan/pvr_arch_queue.c b/src/imagination/vulkan/pvr_arch_queue.c
+index 5c96fec..7e6ee9d 100644
+--- a/src/imagination/vulkan/pvr_arch_queue.c
++++ b/src/imagination/vulkan/pvr_arch_queue.c
+@@ -1057,24 +1057,11 @@ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
+    struct pvr_queue *driver_queue = container_of(queue, struct pvr_queue, vk);
+    struct pvr_device *device = driver_queue->device;
+    VkResult result;
+-   struct timespec q0, q1, q2, q3, q4;
+-   const bool timing = getenv("PVR13_TIME") != NULL;
+-
+-#define QSTAMP(ts) clock_gettime(CLOCK_MONOTONIC, &(ts))
+-#define QDELTA(a, b)                                                       \
+-   (1000ULL * (uint64_t)((b).tv_sec - (a).tv_sec) +                        \
+-    (uint64_t)((b).tv_nsec - (a).tv_nsec) / 1000ULL)
+-
+-   if (timing)
+-      QSTAMP(q0);
+ 
+    result = pvr_clear_last_submits_syncs(driver_queue);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+-   if (timing)
+-      QSTAMP(q1);
+-
+    if (submit->wait_count) {
+       result = pvr_process_queue_waits(driver_queue,
+                                        submit->waits,
+@@ -1083,9 +1070,6 @@ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
+          return result;
+    }
+ 
+-   if (timing)
+-      QSTAMP(q2);
+-
+    struct pvr_suspended_data suspended_data = {0};
+ 
+    for (uint32_t i = 0U; i < submit->command_buffer_count; i++) {
+@@ -1098,25 +1082,12 @@ static VkResult pvr_driver_queue_submit(struct vk_queue *queue,
+          return result;
+    }
+ 
+-   if (timing)
+-      QSTAMP(q3);
+-
+    assert(suspended_data.rts == NULL && "suspended graphics job never resumed");
+ 
+    result = pvr_process_queue_signals(driver_queue,
+                                       submit->signals,
+                                       submit->signal_count);
+ 
+-   if (timing) {
+-      QSTAMP(q4);
+-      fprintf(stderr,
+-              "pvr-q: clear=%llu us waits=%llu us cmds=%llu us sig=%llu us\n",
+-              (unsigned long long)QDELTA(q0, q1),
+-              (unsigned long long)QDELTA(q1, q2),
+-              (unsigned long long)QDELTA(q2, q3),
+-              (unsigned long long)QDELTA(q3, q4));
+-   }
+-
+    if (result != VK_SUCCESS)
+       return result;
+ 
+diff --git a/src/imagination/vulkan/pvr_physical_device.c b/src/imagination/vulkan/pvr_physical_device.c
+index 28f4a86..397de3d 100644
+--- a/src/imagination/vulkan/pvr_physical_device.c
++++ b/src/imagination/vulkan/pvr_physical_device.c
+@@ -1148,6 +1148,7 @@ static bool pvr_device_is_conformant(const struct pvr_device_info *info)
+ {
+    const uint64_t bvnc = pvr_get_packed_bvnc(info);
+    switch (bvnc) {
++   case PVR_BVNC_PACK(22, 87, 104, 18):
+    case PVR_BVNC_PACK(36, 52, 104, 182):
+    case PVR_BVNC_PACK(36, 53, 104, 796):
+       return true;
+diff --git a/src/imagination/vulkan/winsys/pvrsrvkm/pvr_arch_srv_job_render.c b/src/imagination/vulkan/winsys/pvrsrvkm/pvr_arch_srv_job_render.c
+index 7eb96e1..4d0b0ca 100644
+--- a/src/imagination/vulkan/winsys/pvrsrvkm/pvr_arch_srv_job_render.c
++++ b/src/imagination/vulkan/winsys/pvrsrvkm/pvr_arch_srv_job_render.c
+@@ -374,21 +374,6 @@ VkResult PVR_PER_ARCH(srv_render_target_dataset_create)(
+     */
+    uint32_t rgn_header_size = create_info->rgn_header_size;
+ 
+-   if (getenv("PVR13_DUMP_RT")) {
+-      fprintf(stderr,
+-              "pvr-rt: %ux%u rgn=%llu isp_mtile=%08x te_screen=%08x "
+-              "mt1=%08x mt2=%08x stride=%u mtile_stride=%u tpc=%llu "
+-              "tpc_stride=%llu align=%u\n",
+-              create_info->width, create_info->height,
+-              (unsigned long long)rgn_header_size, isp_mtile_size,
+-              rogue_te_regs.screen, rogue_te_regs.mtile1, rogue_te_regs.mtile2,
+-              rogue_te_regs.mtile_stride,
+-              create_info->tpc_stride,
+-              (unsigned long long)create_info->tpc_size,
+-              (unsigned long long)create_info->tpc_stride,
+-              create_info->samples);
+-   }
+-
+    result = pvr_srv_rgx_create_hwrt_dataset(
+       ws->render_fd,
+       pvr_rogue_get_cr_multisamplectl_val(create_info->samples, true),
+@@ -859,24 +844,6 @@ static void pvr_pack_cmd_3d_113(uint8_t dst[PVR_CMD3D_113_SIZE],
+    memcpy(dst + 0x118, r->pds_pr_bgnd, sizeof(r->pds_pr_bgnd));
+ 
+    pvr_put_u32(dst + 0x130, src->flags);
+-
+-   {
+-      const char *e;
+-      if ((e = getenv("PVR13_ISPCTL")))
+-         pvr_put_u32(dst + 0x30, (uint32_t)strtoul(e, NULL, 0));
+-      if ((e = getenv("PVR13_BGobjVALS")))
+-         pvr_put_u32(dst + 0x28, (uint32_t)strtoul(e, NULL, 0));
+-      if (getenv("PVR13_3D_FLAGS0"))
+-         pvr_put_u32(dst + 0x130, 0);
+-      if ((e = getenv("PVR13_BGOBJDEPTH")))
+-         pvr_put_u32(dst + 0x24, (uint32_t)strtoul(e, NULL, 0));
+-      if ((e = getenv("PVR13_ZLSCTL")))
+-         pvr_put_u64(dst + 0x60, strtoull(e, NULL, 0));
+-      if ((e = getenv("PVR13_ZLSSTRIDE")))
+-         pvr_put_u32(dst + 0x134, (uint32_t)strtoul(e, NULL, 0));
+-      if ((e = getenv("PVR13_SLSSTRIDE")))
+-         pvr_put_u32(dst + 0x138, (uint32_t)strtoul(e, NULL, 0));
+-   }
+    pvr_put_u32(dst + 0x134, src->zls_stride);
+    pvr_put_u32(dst + 0x138, src->sls_stride);
+    pvr_put_u32(dst + 0x13c, src->execute_count);
+diff --git a/src/imagination/vulkan/winsys/pvrsrvkm/pvr_srv.c b/src/imagination/vulkan/winsys/pvrsrvkm/pvr_srv.c
+index cfdc273..32b23fc 100644
+--- a/src/imagination/vulkan/winsys/pvrsrvkm/pvr_srv.c
++++ b/src/imagination/vulkan/winsys/pvrsrvkm/pvr_srv.c
+@@ -233,17 +233,6 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
+    os_get_page_size(&srv_ws->base.page_size);
+    srv_ws->base.log2_page_size = util_logbase2(srv_ws->base.page_size);
+ 
+-   /* Experimental: bigger GPU pages to cut TLB misses. */
+-   if (getenv("PVR13_PAGE_LOG2")) {
+-      uint32_t log2 = (uint32_t)atoi(getenv("PVR13_PAGE_LOG2"));
+-
+-      if (log2 >= 12 && log2 <= 20) {
+-         srv_ws->base.log2_page_size = log2;
+-         srv_ws->base.page_size = 1U << log2;
+-         fprintf(stderr, "pvr-page: log2_page_size=%u\n", log2);
+-      }
+-   }
+-
+    result = pvr_srv_get_heap_count(srv_ws->base.render_fd, &heap_count);
+    if (result != VK_SUCCESS)
+       goto err_pvr_srv_int_ctx_destroy;
+@@ -263,13 +252,6 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
+                                         &dump_size,
+                                         &dump_carveout,
+                                         &dump_log2);
+-      if (getenv("PVR13_HEAPS")) {
+-         fprintf(stderr,
+-                 "pvr-heap[%u]: name=%s base=0x%llx size=0x%llx pages=0x%x log2=%u\n",
+-                 i, heap_name, (unsigned long long)dump_base.addr,
+-                 (unsigned long long)dump_size,
+-                 (unsigned)(1U << dump_log2), dump_log2);
+-      }
+       if (result != VK_SUCCESS)
+          goto err_pvr_srv_int_ctx_destroy;
+ 
+@@ -279,15 +261,8 @@ static VkResult pvr_srv_memctx_init(struct pvr_srv_winsys *srv_ws)
+                (name2),                                   \
+                sizeof((name2))) == 0)
+ 
+-      if (getenv("PVR13_NON4K") && general_heap_idx == -1 &&
+-          strncmp(heap_name, "General NON-4K",
+-                  sizeof("General NON-4K")) == 0) {
+-         general_heap_idx = i;
+-         fprintf(stderr, "pvr-heap: using '%s' (idx %u) as general heap\n",
+-                 heap_name, i);
+-
+-      } else if (pvr_srv_heap_needs_init(general_heap_idx, heap_name,
+-                                         PVR_SRV_GENERAL_HEAP_IDENT)) {
++      if (pvr_srv_heap_needs_init(general_heap_idx, heap_name,
++                                  PVR_SRV_GENERAL_HEAP_IDENT)) {
+          general_heap_idx = i;
+ 
+       } else if (pvr_srv_heap_needs_init(pds_heap_idx, heap_name,
+diff --git a/src/imagination/vulkan/winsys/pvrsrvkm/pvr_srv_bridge.c b/src/imagination/vulkan/winsys/pvrsrvkm/pvr_srv_bridge.c
+index 977f96d..0b9a618 100644
+--- a/src/imagination/vulkan/winsys/pvrsrvkm/pvr_srv_bridge.c
++++ b/src/imagination/vulkan/winsys/pvrsrvkm/pvr_srv_bridge.c
+@@ -49,171 +49,6 @@
+              (bridge_ret).error,                        \
+              strerror(errno))
+ 
+-static bool pvr_dump_cmd_enabled(void)
+-{
+-   static int enabled = -1;
+-
+-   if (enabled < 0) {
+-      const char *s = getenv("PVR_DUMP_CMD");
+-
+-      enabled = s && s[0] && s[0] != '0';
+-   }
+-
+-   return enabled;
+-}
+-
+-static void pvr_offsets_once(void)
+-{
+-   static bool done;
+-
+-   if (done)
+-      return;
+-   done = true;
+-
+-   fprintf(stderr,
+-           "pvr-off cmd3d=%zu shared=%zu regs=%zu flags=%zu zls=%zu sls=%zu exec=%zu\n",
+-           sizeof(struct rogue_fwif_cmd_3d),
+-           offsetof(struct rogue_fwif_cmd_3d, cmd_shared),
+-           offsetof(struct rogue_fwif_cmd_3d, regs),
+-           offsetof(struct rogue_fwif_cmd_3d, flags),
+-           offsetof(struct rogue_fwif_cmd_3d, zls_stride),
+-           offsetof(struct rogue_fwif_cmd_3d, sls_stride),
+-           offsetof(struct rogue_fwif_cmd_3d, execute_count));
+-   fprintf(stderr,
+-           "pvr-off 3dregs=%zu usc_out=%zu usc_clear=%zu bgdepth=%zu bgvals=%zu "
+-           "aa=%zu xtp=%zu ctl=%zu tpu=%zu pdsinfo=%zu phantom=%zu view=%zu\n",
+-           sizeof(struct rogue_fwif_3d_regs),
+-           offsetof(struct rogue_fwif_3d_regs, usc_pixel_output_ctrl),
+-           offsetof(struct rogue_fwif_3d_regs, usc_clear_register),
+-           offsetof(struct rogue_fwif_3d_regs, isp_bgobjdepth),
+-           offsetof(struct rogue_fwif_3d_regs, isp_bgobjvals),
+-           offsetof(struct rogue_fwif_3d_regs, isp_aa),
+-           offsetof(struct rogue_fwif_3d_regs, isp_xtp_pipe_enable),
+-           offsetof(struct rogue_fwif_3d_regs, isp_ctl),
+-           offsetof(struct rogue_fwif_3d_regs, tpu),
+-           offsetof(struct rogue_fwif_3d_regs, event_pixel_pds_info),
+-           offsetof(struct rogue_fwif_3d_regs, pixel_phantom),
+-           offsetof(struct rogue_fwif_3d_regs, view_idx));
+-   fprintf(stderr, "pvr-off cmdta=%zu taregs=%zu taflags=%zu\n",
+-           sizeof(struct rogue_fwif_cmd_ta),
+-           offsetof(struct rogue_fwif_cmd_ta, regs),
+-           offsetof(struct rogue_fwif_cmd_ta, flags));
+-   fprintf(stderr, "pvr-off cmdtr=%zu trregs=%zu trflags=%zu\n",
+-           sizeof(struct rogue_fwif_cmd_transfer),
+-           offsetof(struct rogue_fwif_cmd_transfer, regs),
+-           offsetof(struct rogue_fwif_cmd_transfer, flags));
+-}
+-
+-static void pvr_dump_cmd(const char *tag, const void *data, uint32_t size)
+-{
+-   const uint8_t *b = data;
+-
+-   if (!data || !size || !pvr_dump_cmd_enabled())
+-      return;
+-
+-   pvr_offsets_once();
+-
+-   if (!strcmp(tag, "3D") && size >= 16) {
+-      const struct rogue_fwif_cmd_3d *c = data;
+-      const struct rogue_fwif_3d_regs *r = &c->regs;
+-
+-      fprintf(stderr,
+-              "pvr-3d usc_out=%08x clear=%08x,%08x,%08x,%08x bgdepth=%08x "
+-              "bgvals=%08x aa=%08x xtp=%08x ctl=%08x tpu=%08x pdsinfo=%08x "
+-              "phantom=%08x view=%08x\n",
+-              r->usc_pixel_output_ctrl,
+-              r->usc_clear_register[0], r->usc_clear_register[1],
+-              r->usc_clear_register[2], r->usc_clear_register[3],
+-              r->isp_bgobjdepth, r->isp_bgobjvals, r->isp_aa,
+-              r->isp_xtp_pipe_enable, r->isp_ctl, r->tpu,
+-              r->event_pixel_pds_info, r->pixel_phantom, r->view_idx);
+-      fprintf(stderr,
+-              "pvr-3d scissor=%llx dbias=%llx oclq=%llx zlsctl=%llx "
+-              "zload=%llx sten=%llx fbcdc=%llx tpub=%llx\n",
+-              (unsigned long long)r->isp_scissor_base,
+-              (unsigned long long)r->isp_dbias_base,
+-              (unsigned long long)r->isp_oclqry_base,
+-              (unsigned long long)r->isp_zlsctl,
+-              (unsigned long long)r->isp_zload_store_base,
+-              (unsigned long long)r->isp_stencil_load_store_base,
+-              (unsigned long long)r->fb_cdc_zls,
+-              (unsigned long long)r->tpu_border_colour_table);
+-      fprintf(stderr,
+-              "pvr-3d pdsbgnd=%llx,%llx,%llx pbe0=%llx,%llx,%llx "
+-              "flags=%08x zls=%08x sls=%08x exec=%08x\n",
+-              (unsigned long long)r->pds_bgnd[0],
+-              (unsigned long long)r->pds_bgnd[1],
+-              (unsigned long long)r->pds_bgnd[2],
+-              (unsigned long long)r->pbe_word[0][0],
+-              (unsigned long long)r->pbe_word[0][1],
+-              (unsigned long long)r->pbe_word[0][2],
+-              c->flags, c->zls_stride, c->sls_stride, c->execute_count);
+-   }
+-
+-   if (!strcmp(tag, "TA") && size >= sizeof(struct rogue_fwif_cmd_ta)) {
+-      const struct rogue_fwif_cmd_ta *c = data;
+-      const struct rogue_fwif_ta_regs *r = &c->regs;
+-
+-      fprintf(stderr,
+-              "pvr-ta vdm=%llx tpub=%llx ppp=%08x te_psg=%08x tpu=%08x "
+-              "resume0=%08x resume3=%08x pds_ctrl=%08x view=%08x coeff=%08x "
+-              "flags=%08x fence=%llx:%08x\n",
+-              (unsigned long long)r->vdm_ctrl_stream_base,
+-              (unsigned long long)r->tpu_border_colour_table,
+-              r->ppp_ctrl, r->te_psg, r->tpu,
+-              r->vdm_context_resume_task0_size,
+-              r->vdm_context_resume_task3_size,
+-              r->pds_ctrl, r->view_idx, r->pds_coeff_free_prog,
+-              c->flags,
+-              (unsigned long long)c->partial_render_ta_3d_fence.ufo_addr.addr,
+-              c->partial_render_ta_3d_fence.value);
+-   }
+-
+-   if (!strcmp(tag, "3D") && size >= 16) {
+-      const struct rogue_fwif_cmd_3d *c = data;
+-      const struct rogue_fwif_3d_regs *r = &c->regs;
+-
+-      fprintf(stderr,
+-              "pvr-3d usc_out=%08x clear=%08x,%08x,%08x,%08x bgdepth=%08x "
+-              "bgvals=%08x aa=%08x xtp=%08x ctl=%08x tpu=%08x pdsinfo=%08x "
+-              "pdsdata=%08x view=%08x\n",
+-              r->usc_pixel_output_ctrl,
+-              r->usc_clear_register[0], r->usc_clear_register[1],
+-              r->usc_clear_register[2], r->usc_clear_register[3],
+-              r->isp_bgobjdepth, r->isp_bgobjvals, r->isp_aa,
+-              r->isp_xtp_pipe_enable, r->isp_ctl, r->tpu,
+-              r->event_pixel_pds_info, r->event_pixel_pds_data, r->view_idx);
+-      fprintf(stderr,
+-              "pvr-3d scissor=%llx dbias=%llx oclq=%llx zlsctl=%llx "
+-              "zload=%llx sten=%llx fbcdc=%llx tpub=%llx\n",
+-              (unsigned long long)r->isp_scissor_base,
+-              (unsigned long long)r->isp_dbias_base,
+-              (unsigned long long)r->isp_oclqry_base,
+-              (unsigned long long)r->isp_zlsctl,
+-              (unsigned long long)r->isp_zload_store_base,
+-              (unsigned long long)r->isp_stencil_load_store_base,
+-              (unsigned long long)r->fb_cdc_zls,
+-              (unsigned long long)r->tpu_border_colour_table);
+-      fprintf(stderr,
+-              "pvr-3d pdsbgnd=%llx,%llx,%llx prbgnd=%llx,%llx,%llx "
+-              "flags=%08x zls=%08x sls=%08x exec=%08x\n",
+-              (unsigned long long)r->pds_bgnd[0],
+-              (unsigned long long)r->pds_bgnd[1],
+-              (unsigned long long)r->pds_bgnd[2],
+-              (unsigned long long)r->pds_pr_bgnd[0],
+-              (unsigned long long)r->pds_pr_bgnd[1],
+-              (unsigned long long)r->pds_pr_bgnd[2],
+-              c->flags, c->zls_stride, c->sls_stride, c->execute_count);
+-   }
+-
+-   for (uint32_t off = 0; off < size; off += 16) {
+-      fprintf(stderr, "pvr-cmd-%s %04x:", tag, off);
+-      for (uint32_t i = 0; i < 16 && off + i < size; i++)
+-         fprintf(stderr, " %02x", b[off + i]);
+-      fprintf(stderr, "\n");
+-   }
+-   fprintf(stderr, "pvr-cmd-%s size=%u\n", tag, size);
+-}
+ 
+ static int pvr_srv_bridge_call(int fd,
+                                uint8_t bridge_id,
+@@ -1178,8 +1013,6 @@ VkResult pvr_srv_rgx_submit_transfer2(int fd,
+ 
+    int result;
+ 
+-   for (uint32_t dmp_i = 0; dmp_i < prepare_count; dmp_i++)
+-      pvr_dump_cmd("TQ", (const uint8_t *)fw_command, cmd_size[dmp_i]);
+    result = pvr_srv_bridge_call(fd,
+                                 PVR_SRV_BRIDGE_RGXTQ,
+                                 PVR_SRV_BRIDGE_RGXTQ_RGXSUBMITTRANSFER2,
+@@ -1725,8 +1558,6 @@ VkResult pvr_srv_rgx_kick_render2(int fd,
+       .cmd_ta_size = cmd_geom_size,
+    };
+ 
+-   pvr_dump_cmd("TA", cmd_geom, cmd_geom_size);
+-   pvr_dump_cmd("3D", cmd_frag, cmd_frag_size);
+    struct pvr_srv_rgx_kick_ta3d2_ret ret = {
+       .error = PVR_SRV_ERROR_BRIDGE_CALL_FAILED,
+       .update_fence = -1,
+-- 
+2.53.0
+

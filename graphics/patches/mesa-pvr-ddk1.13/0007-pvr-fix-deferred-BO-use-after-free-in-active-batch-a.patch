@@ -1,0 +1,106 @@
+From 811b2d2f4c743e33503fbe7c0c9e43da5c8d9c9a Mon Sep 17 00:00:00 2001
+From: plmzaq2112 <plmzaq2112@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 17:43:05 +0800
+Subject: [PATCH 7/7] pvr: fix deferred BO use-after-free in active batch and
+ restrict twiddle to strict POT textures
+
+---
+ src/gallium/drivers/pvr/pvr_job.c    | 29 +++++++++++++++++-----------
+ src/gallium/drivers/pvr/pvr_job.h    |  4 +++-
+ src/gallium/drivers/pvr/pvr_screen.c |  4 +++-
+ 3 files changed, 24 insertions(+), 13 deletions(-)
+
+diff --git a/src/gallium/drivers/pvr/pvr_job.c b/src/gallium/drivers/pvr/pvr_job.c
+index e550f39..997fc1d 100644
+--- a/src/gallium/drivers/pvr/pvr_job.c
++++ b/src/gallium/drivers/pvr/pvr_job.c
+@@ -626,15 +626,15 @@ pvr_bo_destroy_deferred(struct pvr_screen *screen, struct pvr_gl_bo *bo)
+       pvr_bo_destroy(bo);
+       return;
+    }
+-   /* Attach BO to the most recently submitted pending slot if any GPU job is in-flight */
+-   unsigned prev = (g->batch_slot + PVR_RING_SLOTS - 1U) % PVR_RING_SLOTS;
+-   if (g->pending_fence[prev] >= 0) {
+-      if (g->pending_num_transient[prev] < 512U) {
+-         g->pending_transient_bos[prev][g->pending_num_transient[prev]++] = bo;
+-         return;
+-      }
+-      pvr_gpu_wait_idle(screen);
++   /* Defer BO destruction until the CURRENT recording batch (and all prior work) finishes on GPU! */
++   if (g->num_deferred_bos < 512U) {
++      g->deferred_bos[g->num_deferred_bos++] = bo;
++      return;
+    }
++   pvr_gpu_wait_idle(screen);
++   for (unsigned i = 0; i < g->num_deferred_bos; i++)
++      pvr_bo_destroy(g->deferred_bos[i]);
++   g->num_deferred_bos = 0;
+    pvr_bo_destroy(bo);
+ }
+ 
+@@ -2329,14 +2329,21 @@ pvr_batch_flush(struct pvr_context *ctx)
+    unsigned slot = b->slot;
+    if (res == VK_SUCCESS && fence_frag >= 0) {
+       g->pending_fence[slot] = fence_frag;
+-      for (unsigned i = 0; i < b->num_transient_bos; i++)
+-         g->pending_transient_bos[slot][i] = b->transient_bos[i];
+-      g->pending_num_transient[slot] = b->num_transient_bos;
++      uint32_t cnt = 0;
++      for (unsigned i = 0; i < b->num_transient_bos && cnt < 1024U; i++)
++         g->pending_transient_bos[slot][cnt++] = b->transient_bos[i];
++      for (unsigned i = 0; i < g->num_deferred_bos && cnt < 1024U; i++)
++         g->pending_transient_bos[slot][cnt++] = g->deferred_bos[i];
++      g->pending_num_transient[slot] = cnt;
++      g->num_deferred_bos = 0;
+       g->batch_slot = (g->batch_slot + 1U) % PVR_RING_SLOTS;
+    } else {
+       if (fence_frag >= 0) close(fence_frag);
+       for (unsigned i = 0; i < b->num_transient_bos; i++)
+          pvr_bo_destroy(b->transient_bos[i]);
++      for (unsigned i = 0; i < g->num_deferred_bos; i++)
++         pvr_bo_destroy(g->deferred_bos[i]);
++      g->num_deferred_bos = 0;
+    }
+ 
+    static long g_perf_t0;
+diff --git a/src/gallium/drivers/pvr/pvr_job.h b/src/gallium/drivers/pvr/pvr_job.h
+index e325c78..3796c98 100644
+--- a/src/gallium/drivers/pvr/pvr_job.h
++++ b/src/gallium/drivers/pvr/pvr_job.h
+@@ -110,8 +110,10 @@ struct pvr_gpu_state {
+    uint8_t *scratch_pds_map[PVR_RING_SLOTS];
+ 
+    int pending_fence[PVR_RING_SLOTS];
+-   struct pvr_gl_bo *pending_transient_bos[PVR_RING_SLOTS][512];
++   struct pvr_gl_bo *pending_transient_bos[PVR_RING_SLOTS][1024];
+    uint32_t pending_num_transient[PVR_RING_SLOTS];
++   struct pvr_gl_bo *deferred_bos[512];
++   uint32_t num_deferred_bos;
+    uint32_t batch_slot;
+ 
+    /* Pre-compiled clear VS */
+diff --git a/src/gallium/drivers/pvr/pvr_screen.c b/src/gallium/drivers/pvr/pvr_screen.c
+index d606517..970f296 100644
+--- a/src/gallium/drivers/pvr/pvr_screen.c
++++ b/src/gallium/drivers/pvr/pvr_screen.c
+@@ -188,6 +188,8 @@ pvr_resource_create(struct pipe_screen *pscreen,
+        !(templat->bind & (PIPE_BIND_SCANOUT | PIPE_BIND_SHARED | PIPE_BIND_RENDER_TARGET | PIPE_BIND_DEPTH_STENCIL)) &&
+        templat->width0 >= 16 && templat->height0 >= 16 &&
+        templat->width0 <= 2048 && templat->height0 <= 2048 &&
++       util_is_power_of_two_nonzero(templat->width0) &&
++       util_is_power_of_two_nonzero(templat->height0) &&
+        !util_format_is_compressed(templat->format)) {
+       uint32_t tw_w = util_next_power_of_two(templat->width0);
+       uint32_t tw_h = util_next_power_of_two(templat->height0);
+@@ -208,7 +210,7 @@ pvr_resource_create(struct pipe_screen *pscreen,
+    }
+    if (!res->bo && !screen->ro && templat->target == PIPE_TEXTURE_2D &&
+        (templat->bind & PIPE_BIND_SHARED) && (templat->bind & PIPE_BIND_RENDER_TARGET) &&
+-       templat->width0 >= 320 && templat->height0 >= 320) {
++       templat->width0 >= 720 && templat->height0 >= 1000) {
+       uint32_t cma_stride = 0;
+       uint32_t bpp = util_format_get_blocksizebits(templat->format);
+       int cma_fd = pvr_alloc_cma_dumb_fd(screen, templat->width0, templat->height0, bpp, &cma_stride);
+-- 
+2.53.0
+

@@ -1,0 +1,226 @@
+diff --git a/meson.build b/meson.build
+index ef89ec8..07732f7 100644
+--- a/meson.build
++++ b/meson.build
+@@ -232,6 +232,7 @@ with_gallium_i915 = gallium_drivers.contains('i915')
+ with_gallium_svga = gallium_drivers.contains('svga')
+ with_gallium_virgl = gallium_drivers.contains('virgl')
+ with_gallium_lima = gallium_drivers.contains('lima')
++with_gallium_pvr = gallium_drivers.contains('pvr')
+ with_gallium_zink = gallium_drivers.contains('zink')
+ with_gallium_d3d12 = gallium_drivers.contains('d3d12')
+ with_gallium_asahi = gallium_drivers.contains('asahi')
+@@ -263,6 +264,7 @@ with_gallium_drm = system_has_kms_drm and [
+   with_gallium_etnaviv,
+   with_gallium_freedreno,
+   with_gallium_lima,
++  with_gallium_pvr,
+   with_gallium_panfrost,
+   with_gallium_v3d,
+   with_gallium_vc4,
+diff --git a/meson.options b/meson.options
+index f3edd3d..365c0d8 100644
+--- a/meson.options
++++ b/meson.options
+@@ -86,7 +86,7 @@ option(
+   choices : [
+     'all', 'auto',
+     'asahi', 'crocus', 'd3d12', 'ethosu', 'etnaviv', 'freedreno', 'i915', 'iris',
+-    'lima', 'llvmpipe', 'nouveau', 'panfrost', 'r300', 'r600', 'radeonsi',
++    'lima', 'llvmpipe', 'nouveau', 'panfrost', 'pvr', 'r300', 'r600', 'radeonsi',
+     'rocket', 'softpipe', 'svga', 'tegra', 'v3d', 'vc4', 'virgl', 'zink',
+   ],
+   description : 'List of gallium drivers to build. If this is set to auto ' +
+diff --git a/src/gallium/auxiliary/pipe-loader/meson.build b/src/gallium/auxiliary/pipe-loader/meson.build
+index a4a13c0..d4500f4 100644
+--- a/src/gallium/auxiliary/pipe-loader/meson.build
++++ b/src/gallium/auxiliary/pipe-loader/meson.build
+@@ -24,6 +24,9 @@ endif
+ if with_gallium_lima
+   renderonly_drivers_c_args += '-DGALLIUM_LIMA'
+ endif
++if with_gallium_pvr
++  renderonly_drivers_c_args += '-DGALLIUM_PVR'
++endif
+ if with_gallium_v3d
+   renderonly_drivers_c_args += '-DGALLIUM_V3D'
+ endif
+diff --git a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
+index d030845..21e3a40 100644
+--- a/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
++++ b/src/gallium/auxiliary/pipe-loader/pipe_loader_drm.c
+@@ -88,6 +88,7 @@ static const struct drm_driver_descriptor *driver_descriptors[] = {
+    &ethosu_driver_descriptor,
+    &tegra_driver_descriptor,
+    &lima_driver_descriptor,
++   &pvr_driver_descriptor,
+    &zink_driver_descriptor,
+    &kmsro_driver_descriptor,
+ };
+@@ -378,6 +379,9 @@ pipe_loader_get_compatible_render_capable_device_fds(int kms_only_fd, unsigned i
+ #if defined GALLIUM_LIMA
+       "lima",
+ #endif
++#if defined GALLIUM_PVR
++      "pvr",
++#endif
+ #if defined GALLIUM_PANFROST
+       "panfrost",
+       "panthor",
+diff --git a/src/gallium/auxiliary/target-helpers/drm_helper.h b/src/gallium/auxiliary/target-helpers/drm_helper.h
+index e53b7ed..7a22a87 100644
+--- a/src/gallium/auxiliary/target-helpers/drm_helper.h
++++ b/src/gallium/auxiliary/target-helpers/drm_helper.h
+@@ -417,6 +417,27 @@ DRM_DRIVER_DESCRIPTOR(lima, lima_driconf, ARRAY_SIZE(lima_driconf))
+ DRM_DRIVER_DESCRIPTOR_STUB(lima)
+ #endif
+ 
++#ifdef GALLIUM_PVR
++#include "pvr/drm/pvr_drm_public.h"
++
++static struct pipe_screen *
++pipe_pvr_create_screen(int fd, const struct pipe_screen_config *config)
++{
++   struct pipe_screen *screen;
++
++   screen = pvr_drm_screen_create(fd, config);
++   return screen ? debug_screen_wrap(screen) : NULL;
++}
++
++const driOptionDescription pvr_driconf[] = {
++      #include "pvr/driinfo_pvr.h"
++};
++DRM_DRIVER_DESCRIPTOR(pvr, pvr_driconf, ARRAY_SIZE(pvr_driconf))
++
++#else
++DRM_DRIVER_DESCRIPTOR_STUB(pvr)
++#endif
++
+ #ifdef GALLIUM_ZINK
+ #include "zink/zink_public.h"
+ 
+@@ -512,6 +533,9 @@ const driOptionDescription kmsro_driconf[] = {
+ #ifdef GALLIUM_LIMA
+       #include "lima/driinfo_lima.h"
+ #endif
++#ifdef GALLIUM_PVR
++      #include "pvr/driinfo_pvr.h"
++#endif
+ #ifdef GALLIUM_ZINK
+       #include "zink/driinfo_zink.h"
+ #endif
+diff --git a/src/gallium/auxiliary/target-helpers/drm_helper_public.h b/src/gallium/auxiliary/target-helpers/drm_helper_public.h
+index fe0e122..fec39bc 100644
+--- a/src/gallium/auxiliary/target-helpers/drm_helper_public.h
++++ b/src/gallium/auxiliary/target-helpers/drm_helper_public.h
+@@ -26,6 +26,7 @@ extern const struct drm_driver_descriptor rocket_driver_descriptor;
+ extern const struct drm_driver_descriptor ethosu_driver_descriptor;
+ extern const struct drm_driver_descriptor tegra_driver_descriptor;
+ extern const struct drm_driver_descriptor lima_driver_descriptor;
++extern const struct drm_driver_descriptor pvr_driver_descriptor;
+ extern const struct drm_driver_descriptor zink_driver_descriptor;
+ extern const struct drm_driver_descriptor kmsro_driver_descriptor;
+ 
+diff --git a/src/gallium/meson.build b/src/gallium/meson.build
+index 0bdbb59..fcec7ee 100644
+--- a/src/gallium/meson.build
++++ b/src/gallium/meson.build
+@@ -191,6 +191,12 @@ if with_gallium_lima
+ else
+   driver_lima = declare_dependency()
+ endif
++if with_gallium_pvr
++  subdir('winsys/pvr/drm')
++  subdir('drivers/pvr')
++else
++  driver_pvr = declare_dependency()
++endif
+ if with_gallium_rocket
+   subdir('winsys/rocket/drm')
+   subdir('drivers/rocket')
+diff --git a/src/gallium/targets/dri/meson.build b/src/gallium/targets/dri/meson.build
+index 925c512..6a29cdf 100644
+--- a/src/gallium/targets/dri/meson.build
++++ b/src/gallium/targets/dri/meson.build
+@@ -60,7 +60,7 @@ libgallium_dri = shared_library(
+     driver_swrast, driver_r300, driver_r600, driver_radeonsi, driver_nouveau,
+     driver_kmsro, driver_v3d, driver_vc4, driver_freedreno, driver_etnaviv,
+     driver_tegra, driver_i915, driver_svga, driver_virgl,
+-    driver_panfrost, driver_iris, driver_lima, driver_zink, driver_d3d12,
++    driver_panfrost, driver_iris, driver_lima, driver_pvr, driver_zink, driver_d3d12,
+     driver_asahi, driver_crocus, driver_rocket, driver_ethosu
+   ],
+   install : true,
+diff --git a/src/gallium/targets/dril/dril_target.c b/src/gallium/targets/dril/dril_target.c
+index b5ba518..93a82aa 100644
+--- a/src/gallium/targets/dril/dril_target.c
++++ b/src/gallium/targets/dril/dril_target.c
+@@ -685,5 +685,6 @@ DEFINE_LOADER_DRM_ENTRYPOINT(sun4i_drm)
+ DEFINE_LOADER_DRM_ENTRYPOINT(udl)
+ DEFINE_LOADER_DRM_ENTRYPOINT(zynqmp_dpsub)
+ DEFINE_LOADER_DRM_ENTRYPOINT(lima)
++DEFINE_LOADER_DRM_ENTRYPOINT(pvr)
+ DEFINE_LOADER_DRM_ENTRYPOINT(d3d12)
+ DEFINE_LOADER_DRM_ENTRYPOINT(zink)
+diff --git a/src/gallium/targets/dril/meson.build b/src/gallium/targets/dril/meson.build
+index 55f10dc..eca6d2c 100644
+--- a/src/gallium/targets/dril/meson.build
++++ b/src/gallium/targets/dril/meson.build
+@@ -122,6 +122,7 @@ foreach d : [[with_gallium_kmsro, [
+                (with_gallium_radeonsi and with_amdgpu_virtio),
+                ['virtio_gpu']],
+              [with_gallium_lima, ['lima']],
++             [with_gallium_pvr, ['pvr']],
+              [with_gallium_d3d12, ['d3d12']],
+              [with_gallium_zink, ['zink']],
+              [with_gallium_asahi, ['asahi']]]
+diff --git a/src/gallium/winsys/kmsro/drm/kmsro_drm_winsys.c b/src/gallium/winsys/kmsro/drm/kmsro_drm_winsys.c
+index 2ead5db..6c45b8e 100644
+--- a/src/gallium/winsys/kmsro/drm/kmsro_drm_winsys.c
++++ b/src/gallium/winsys/kmsro/drm/kmsro_drm_winsys.c
+@@ -32,6 +32,7 @@
+ #include "freedreno/drm/freedreno_drm_public.h"
+ #include "panfrost/drm/panfrost_drm_public.h"
+ #include "lima/drm/lima_drm_public.h"
++#include "pvr/drm/pvr_drm_public.h"
+ #include "asahi/drm/asahi_drm_public.h"
+ #include "zink/drm/zink_drm_public.h"
+ #include "xf86drm.h"
+@@ -101,6 +102,11 @@ struct pipe_screen *kmsro_drm_screen_create(int kms_fd,
+ #if defined(GALLIUM_FREEDRENO)
+          ro->create_for_resource = renderonly_create_kms_dumb_buffer_for_resource;
+          screen = fd_drm_screen_create_renderonly(ro->gpu_fd, ro, config);
++#endif
++      } else if (strcmp(render_dev_name, "pvr") == 0) {
++#if defined(GALLIUM_PVR)
++         ro->create_for_resource = renderonly_create_kms_dumb_buffer_for_resource;
++         screen = pvr_drm_screen_create_renderonly(ro->gpu_fd, ro, config);
+ #endif
+       } else if (strcmp(render_dev_name, "lima") == 0) {
+ #if defined(GALLIUM_LIMA)
+diff --git a/src/imagination/meson.build b/src/imagination/meson.build
+index b812c9a..0ffd597 100644
+--- a/src/imagination/meson.build
++++ b/src/imagination/meson.build
+@@ -13,7 +13,7 @@ inc_imagination = include_directories([
+ 
+ subdir('csbgen')
+ 
+-if with_imagination_vk or with_tools.contains('imagination')
++if with_imagination_vk or with_gallium_pvr or with_tools.contains('imagination')
+   subdir('common')
+   subdir('pco')
+   subdir('ds')
+diff --git a/src/meson.build b/src/meson.build
+index c4dece9..363dc2e 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -95,7 +95,7 @@ endif
+ if with_gallium_freedreno or with_freedreno_vk or with_tools.contains('freedreno')
+   subdir('freedreno')
+ endif
+-if with_imagination_vk or with_tools.contains('imagination') or get_option('html-docs').allowed()
++if with_imagination_vk or with_gallium_pvr or with_tools.contains('imagination') or get_option('html-docs').allowed()
+   subdir('imagination')
+ endif
+ if with_any_intel
